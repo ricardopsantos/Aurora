@@ -1,0 +1,21 @@
+# summary: runs the Rust and Python test suites on every push and pull request (Linux).
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # bash-mode's sandbox is bubblewrap; Ubuntu 24.04 blocks the user namespaces it needs unless this is off.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo test --locked --workspace
+      # the Python tests drive this binary (the Rust loop is the default)
+      - run: cargo build --release --locked -p aurora-cli
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q

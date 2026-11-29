@@ -5,12 +5,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from aurora import _PINNED_VERSION
+
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "documents" / "migration" / "build_parity.py"
 TABLE = ROOT / "documents" / "migration" / "03-FEATURE-PARITY.md"
 
 
 def test_table_is_current():
+    if _PINNED_VERSION:   # the published copy: some titles come from git history it does not have
+        pytest.skip("work repository only")
     p = subprocess.run([sys.executable, str(TOOL), "--check"], capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stderr
 

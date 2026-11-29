@@ -115,7 +115,7 @@ def test_chained_cd_export_and_cd_dash_carry_over(tmp_path):
 def test_source_activates_a_venv_like_script(tmp_path):
     (tmp_path / "activate").write_text("export VIRTUAL_ENV=/x\nexport PATH=/x/bin:$PATH\n")
     st = bashmode.initial_state(str(tmp_path))
-    _, st = bashmode.run("source activate", st)
+    _, st = bashmode.run("source ./activate", st)   # a bare name is looked up on PATH first
     assert st.env["VIRTUAL_ENV"] == "/x"
     assert st.env["PATH"].startswith("/x/bin:")
 
