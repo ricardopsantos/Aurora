@@ -6,35 +6,37 @@ thread). A /api/send while a turn runs is queued (R373) and runs after it, one t
 
 import os
 import re
+import json
 import threading
 import time
 
 from .. import service
-from ..service import ProviderError
-from . import folders
+from ..service import ProviderError, folders
 
 MAX_EVENTS = 20000          # replay buffer; a reconnect asks for what it missed
 MAX_TRANSCRIPT = 300_000     # one past session sent to the viewer, chars
 MAX_OUTPUT = 20000          # tool output / diff sent to the browser, chars
 APPROVE_TIMEOUT_S = 600.0   # no answer = deny (R418 F3: AURORA_WEB_APPROVE_TIMEOUT overrides it, seconds)
 ANSWERS = {"y", "n", "s"}   # once / deny / stop the turn: never 'always'
-AUTO_CLEAR_RATIO = 0.9      # a turn that ends with the context this full starts the next one fresh
+FULL_RATIO = 0.9            # R645: a turn that ends with the context this full is compacted, or said
 MAX_SENT_IDS = 500                       # R396: remembered outbox ids (a resend window, not a log)
 PRICE_REFRESH_GAP_S = 20                 # R397: a second manual refresh within this is refused (the catalog is ~1 MB)
+CONTINUE = "Continue with what I asked before and you were interrupted on:\n"   # R719
 MAX_QUEUE = 20              # messages waiting behind a running turn; more are refused
 MAX_QUEUE_IMAGE_BYTES = 48_000_000   # R510: pictures (data URLs) held by waiting messages together; more are refused
 MAX_HISTORY = 200           # messages of a resumed session drawn on the page
 MAX_DIFF = 200_000          # diff text sent to the page, chars
 COMMANDS = ("clear", "compact", "context")   # the only commands the page can run; anything else is refused
 MAX_EVENT_BYTES = 32_000_000   # R392 (P7): the replay buffer is capped by size too, not only by count
+TRIMMED = "the start of this chat is no longer shown here: download the chat to read all of it"
 COALESCE_S = 0.05              # R392 (P1): text/think chunks are sent at most every 50 ms ...
 COALESCE_BYTES = 1024          # ... or once 1 KB has gathered
 MAX_STREAMS = 20               # R392 (P12): open /api/stream connections; more get 429
 # R458 (#13): what a typed /command gets instead of a bare refusal: where its web
 # equivalent is, or that it exists only in the terminal
-WEB_EQUIVALENT = {"clear": "the Clear item in the ⋯ menu", "compact": "the Compact item in the ⋯ menu",
-                  "context": "the Context item in the ⋯ menu", "diff": "the Diff item in the ⋯ menu",
-                  "undo": "the Undo item in the ⋯ menu", "model": "the model menu above the message box",
+WEB_EQUIVALENT = {"clear": "the Clear item under Commands", "compact": "the Compact item under Commands",
+                  "context": "the Context item under Commands", "diff": "the Diff item under Commands",
+                  "undo": "the Undo item under Commands", "model": "the model menu above the message box",
                   "plan": "Plan mode in Settings", "new": "New Chat in the sidebar",
                   "resume": "the chat list in the sidebar", "search": "the search box in the sidebar",
                   "export": "the download button on the chat in the sidebar"}
@@ -46,7 +48,7 @@ def typed_command_refusal(text: str) -> str:
     if where:
         return f"typed commands are not run on the web: for /{name} use {where}"
     return (f"/{name or '…'} works only in the terminal (aurora). On the web: Clear, Compact, Context, "
-            "Diff and Undo are in the ⋯ menu, the model menu sits above the message box, "
+            "Diff and Undo are under Commands, the model menu sits above the message box, "
             "Plan mode is in Settings")
 
 
@@ -57,8 +59,7 @@ def _vision_memory(new: dict | None = None) -> dict:
     f = aurora_home() / "web-vision.json"
     if new is not None:
         try:
-            f.write_text(_json.dumps(new), encoding="utf-8")
-            os.chmod(f, 0o600)            # R450 (S10)
+            service.write_text_atomic(f, _json.dumps(new))      # 0600 (R450 S10)
         except OSError:
             pass
         return new
@@ -258,6 +259,42 @@ def web_check(tool: str, args: dict, patterns: list[str] | None = None) -> tuple
     return "", checked
 
 
+BLOCKED_MAX = 8000             # R617: a longer blocked command is not offered for copying (nobody reads it first)
+BLOCKED_REASON = ("not run: the web page's policy blocks this command. This is not a connection or login failure, so do not "
+                  "conclude anything about the machine. Do not retry it or work around it. Show the user the exact "
+                  "command and ask them to run it in their own terminal and paste back the output if they want to.")
+
+
+def blocked_command(tool: str, args: dict) -> dict | None:
+    """R617: what the page shows for a command the denylist refused: {command, cwd, redacted}, or None when there is
+    no command to show. Characters that do not show (control, bidi, zero-width, odd spaces, line separators; a tab
+    too, which a shell completes on) are written out, so what is copied is what was read."""
+    import unicodedata
+    cmd = (args or {}).get("command")
+    if tool not in _COMMAND_TOOLS or not isinstance(cmd, str) or not cmd.strip() or len(cmd) > BLOCKED_MAX:
+        return None
+
+    def visible(s: str) -> str:
+        return "".join(c if c in " \n" or unicodedata.category(c) not in ("Cc", "Cf", "Co", "Cs", "Cn", "Zs", "Zl", "Zp")
+                       else f"\\u{{{ord(c):04x}}}" for c in s)
+    cwd = args.get("cwd") if isinstance(args.get("cwd"), str) else ""
+    (cmd, found), (cwd, found_cwd) = service.redact(cmd), service.redact(cwd)
+    return {"command": visible(cmd), "cwd": visible(cwd), "redacted": found or found_cwd}
+
+
+_COMPACT_NOTICE = re.compile(r"^auto-compact: .*?folded (\d+) older message", re.S)
+
+
+def plain_notice(text: str) -> str:
+    """R620: the core's auto-compact line in everyday words (the terminal keeps its own)."""
+    m = _COMPACT_NOTICE.match(text)
+    if not m:
+        return text
+    n = int(m.group(1))
+    return (f"This chat got too long for the model, so {n} older message{'s were' if n != 1 else ' was'} summarised. "
+            "Aurora carried on; some detail may be lost.")
+
+
 def _ev_size(ev: dict) -> int:
     return 64 + sum(len(v) for v in ev.values() if isinstance(v, str)) + sum(
         len(str(v)) for v in ev.values() if isinstance(v, (dict, list)))
@@ -267,9 +304,12 @@ _NOTE_BLOCK = re.compile(r"\[(Note|File): ([^\]\n]*)\]\n.*?\n\[End of (?:note|fi
 
 
 def _block(n: dict) -> str:
-    """R401 note / R405 file, as the model sees it in front of the message (a file's text goes in raw)."""
+    """R401 note / R405 file, as the model sees it in front of the message (a file's text goes in raw). R671: its
+    title and text cannot end the block early, or a share link would publish what follows."""
     kind = "File" if n.get("kind") == "file" else "Note"
-    return f"[{kind}: {n['title'] or 'Untitled'}]\n{n['text']}\n[End of {kind.lower()}]\n\n"
+    title = re.sub(r"[\r\n]+", " ", (n.get("title") or "").replace("]", ")")) or "Untitled"
+    text = re.sub(r"\[End of (note|file)\]", r"(End of \1)", n["text"])
+    return f"[{kind}: {title}]\n{text}\n[End of {kind.lower()}]\n\n"
 
 
 def _chips_line(found: list[tuple[str, str]]) -> str:
@@ -297,11 +337,17 @@ class WebSession:
                 approve_timeout = float(os.environ.get("AURORA_WEB_APPROVE_TIMEOUT", "") or APPROVE_TIMEOUT_S)
             except ValueError:
                 approve_timeout = APPROVE_TIMEOUT_S
+        if not 0 < approve_timeout < 1e9:       # R636: nan, inf or a negative number
+            approve_timeout = APPROVE_TIMEOUT_S
         self.approve_timeout = approve_timeout
         self.cond = threading.Condition()
+        self._cost_base = ("", 0.0)            # R626: (session id, the counter when that chat began)
+        self._ask_chunks: list[str] = []
+        self._ask_cancel = threading.Event()   # R628
+        self._ask_lock = threading.Lock()      # R623: one side question at a time
+        self._restore_options()
         self.events: list[dict] = []
         self._sizes: list[int] = []                # R416: byte estimate of each kept event, same order as events
-        self._cleared = False                      # R415 (B9): the last turn's auto-clear emptied the history
         self._bytes = 0
         self.boot = str(int(time.time() * 1000))   # R392 (bug 11): ids restart with the process; the page compares this
         self.streams = 0                           # open /api/stream connections
@@ -311,6 +357,7 @@ class WebSession:
         self._last_reset = 0                   # id of the newest reset: a fresh page replays from there, not from event 1
         self.busy = False
         self.busy_client = None                # R458: client_id of the message the running turn answers
+        self._sending: set[str] = set()        # R634: notes going with the message that is running
         self._link_notes: list[dict] = []      # R460: notes a page link loaded into this chat ({id, title, text})
         from . import memory
         memory.install()                       # R462: the `remember` tool (writes the Memory note)
@@ -319,6 +366,7 @@ class WebSession:
         self._sent_ids: dict[str, None] = {}        # R396: outbox ids already accepted, oldest first
         self._queue: list[tuple] = []          # R373: (text, images, shown, temperature, client_id) sent while a turn runs, oldest first
         self._stop = False
+        self._pushed = False                    # R719: the running turn was stopped for a message sent now
         self._approval: dict | None = None     # {"id", "answer"}
         self._approval_seq = 0
         if auto_approve is None:                # R392 (bug 15): the page's switch survives a restart (state.yaml)
@@ -380,23 +428,51 @@ class WebSession:
         log from the newest reset, never a splice of the new log onto the old one."""
         with self.cond:
             last = self._next_id - 1
-            if after > last or (after and boot is not None and boot != self.boot):
-                start = self._fresh_start()
-                first = self.events[0]["id"] if self.events else 1
-                return [{"id": 0, "type": "restart", "boot": self.boot, "t": round(time.time(), 2)}] + self.events[max(0, start + 1 - first):]
-            if after == 0:
-                after = self._fresh_start()
-            if after >= last:
-                self.cond.wait(timeout)
             first = self.events[0]["id"] if self.events else 1
-            return self.events[max(0, after + 1 - first):]
+            missed = 0 < after < first - 1        # R667: what came right after it is already trimmed away
+            if after > last or missed or (after and boot is not None and boot != self.boot):
+                return [{"id": 0, "type": "restart", "boot": self.boot, "last": self._next_id - 1, "t": round(time.time(), 2)}] + self._from_start()
+            if after == 0:
+                if first > 1 and self._last_reset < first:
+                    return self._from_start() or self._wait_after(last, timeout)
+                after = self._fresh_start()
+            return self._wait_after(after, timeout)
+
+    def _wait_after(self, after: int, timeout: float) -> list[dict]:
+        """(holding self.cond) The events after `after`, waiting up to `timeout` when there are none yet."""
+        if after >= self._next_id - 1:
+            self.cond.wait(timeout)
+        first = self.events[0]["id"] if self.events else 1
+        return self.events[max(0, after + 1 - first):]
+
+    def _from_start(self) -> list[dict]:
+        """(holding self.cond) The log a fresh page draws. R667: when its beginning was trimmed away, it says so."""
+        start = self._fresh_start()
+        first = self.events[0]["id"] if self.events else 1
+        shown = self.events[max(0, start + 1 - first):]
+        if shown and first > 1 and self._last_reset < first:
+            return [{"id": 0, "type": "notify", "text": TRIMMED, "t": shown[0]["t"]}] + shown
+        return shown
 
     # ── state ───────────────────────────────────────────────────────────
+    def _chat_cost(self, total: float) -> float:
+        """The engine's counter (what the budget cap uses) runs on across New Chat; the page shows this chat's part."""
+        sid, base = self._cost_base
+        return max(0.0, total - base) if sid == self.engine.session.id and total >= base else total
+
+    def _cost_shown(self, st) -> float | None:
+        """R626: this chat's cost for the top bar; None for a local model, or one whose price is not known."""
+        name = self.engine.current.get("provider", "")
+        if self.engine.current.get("model") == "local" or service.provider_is_local(self.engine.cfg, name) or not st.cost_known:
+            return None
+        return round(self._chat_cost(float(st.cost_usd)), 6)
+
     def state(self) -> dict:
         model = self.engine.current.get("model", "")
         try:
             st = self.engine.context_stats()
-            ctx = {"used": st.used, "limit": st.limit, "live_model": st.local_model, "compactions": getattr(st, "compactions", 0)}
+            ctx = {"used": st.used, "limit": st.limit, "live_model": st.local_model, "compactions": getattr(st, "compactions", 0),
+                   "cost": self._cost_shown(st)}
         except Exception:
             ctx = {}
         with self.cond:
@@ -406,7 +482,7 @@ class WebSession:
                 "plan_mode": bool(getattr(self.engine, "plan_mode", False)), "streams": self.streams,
                 "stt": bool(os.environ.get("AURORA_WEB_STT_URL")),
                 "idle_s": round(time.time() - self.last_activity, 1) if self.last_activity else None,
-                "session_id": self.engine.session.id, "chat_empty": not self.engine.messages, "version": _code_version(), "queued": len(self._queue), "vision": self.vision()}
+                "skills": self.skills(), "session_id": self.engine.session.id, "chat_empty": not self.engine.messages, "version": _code_version(), "queued": len(self._queue), "vision": self.vision()}
 
     def search(self, query: str, limit: int = 30) -> list[dict]:
         """R377: sessions whose log contains `query` (case-insensitive), newest first, one snippet each."""
@@ -416,7 +492,7 @@ class WebSession:
         cur = self.engine.session.id
         v = folders.view()
         hidden, titles = set(v["hidden"]), v["titles"]
-        return [{"id": sid, "short": sid[:6], "when": when, "ts": service.session_mtime(sid), "first": titles.get(sid, snip), "current": sid == cur,
+        return [{"id": sid, "short": sid[:6], "when": when, "ts": service.session_mtime(sid), "first": titles.get(sid) or service.session_first(sid) or snip, "current": sid == cur,
                  "prompts": service.count_prompts(sid), "renamed": sid in titles, "snippet": snip, "hits": hits, "capped": capped}
                 for sid, when, _ev, snip, hits, capped in service.search_sessions(query[:200], limit + len(hidden), counts=True)
                 if sid not in hidden][:limit]
@@ -491,7 +567,7 @@ class WebSession:
         if hit and time.monotonic() - hit[0] < VISION_CACHE_S:
             return hit[1]
         if not probe:
-            return False
+            return bool(hit and hit[1])    # R687: an old answer stands until the next probe, not "no" after ten minutes
         try:
             prov = self.engine._provider_for(self.engine.current)
             ok = getattr(prov, "serves_vision", lambda: False)()
@@ -521,29 +597,122 @@ class WebSession:
         if rule not in (self.engine.system or ""):
             self.engine.system = (self.engine.system or "") + rule
 
-    def _context_rule(self) -> None:
-        """R460: the notes a page link (`/?note=<id>`, see `load_note`) loaded into this chat go into the system
-        prompt, in one <context-notes> block. Re-applied before every turn because a reset (auto-clear) or a resume
-        starts from the bare system prompt. Runs on the turn thread or holding the claim: the one writer."""
-        system = self.engine.system or ""
-        if CTX_START in system and CTX_END in system:
-            a = system.index(CTX_START)
-            system = system[:a] + system[system.index(CTX_END, a) + len(CTX_END):]
-        if self._link_notes:
-            system += (f"{CTX_START}The user loaded these notes as background for this chat. Use them when they help; "
-                       "do not repeat them back unless asked.\n\n" + "\n\n".join(_ctx_part(n) for n in self._link_notes)
-                       + CTX_END)
-        self.engine.system = system
-
     def _restore_context_notes(self) -> None:
         """R460: a resumed chat gets back the notes a link loaded into it (from its log)."""
         got: dict[str, dict] = {}
-        for r in self.engine.session.iter_records(events={"context_note"}):
+        for r in self.engine.session.iter_records(events={"context_note", "context_note_off"}):
+            if r.get("event") == "context_note_off":       # R618: switched off later in that chat
+                got.pop(r.get("id"), None)
+                continue
             if isinstance(r.get("id"), str) and isinstance(r.get("text"), str):
                 got.pop(r["id"], None)
                 got[r["id"]] = {"id": r["id"], "title": str(r.get("title", "")), "text": r["text"]}
         self._link_notes = list(got.values())
-        self._context_rule()
+
+    def _in_chat(self, n: dict) -> bool:
+        """R634: the model has this note: its block is in a message of the history (or goes with the one starting now).
+        Read from the history, so a note that a compact, a clear or a rewind took away counts as not sent again."""
+        if n["id"] in self._sending:
+            return True
+        block = _ctx_block(n).strip()
+        for m in list(self.engine.messages):
+            if m.get("role") == "user":
+                c = m.get("content")
+                c = c if isinstance(c, str) else "\n".join(str(x.get("text", "")) for x in c if isinstance(x, dict)) if isinstance(c, list) else ""
+                if block in c:
+                    return True
+        return False
+
+    def _pending(self) -> list[dict]:
+        return [n for n in list(self._link_notes) if not self._in_chat(n)]
+
+    def _attach(self, text: str, shown: str) -> tuple[str, str]:
+        """R636: the turn slot is already taken here: an error must not leave the session busy for good."""
+        try:
+            return self._attach_notes(text, shown)
+        except Exception as e:
+            self._sending = set()
+            self.emit("notify", text=f"sent without the notes switched on: {type(e).__name__}: {e}")
+            return text, shown
+
+    def _attach_notes(self, text: str, shown: str) -> tuple[str, str]:
+        """R634: as a message starts, the notes switched on and not in the chat yet go in front of it, once."""
+        add = [n for n in self._pending() if _ctx_block(n) not in text]
+        why = self._notes_fit(add) if add else ""
+        if why:
+            self.emit("notify", text="sent without the notes switched on: " + why)
+            add = []
+        if add:
+            text = "".join(_ctx_block(n) for n in add) + text
+            _, names, rest = _split_notes(text)
+            shown = f"{names}\n{rest}"
+        self._sending = {n["id"] for n in self._link_notes if _ctx_block(n) in text}
+        return text, shown
+
+    def _emit_skills(self) -> None:
+        self.emit("skills", on=[n["id"] for n in self._link_notes])
+
+    def skills(self) -> list[dict]:
+        """R618/R634: the notes switched on in this chat: {id, title, tokens, sent}."""
+        return [{"id": n["id"], "title": n["title"], "tokens": service.estimate_tokens(n["text"]), "sent": self._in_chat(n)}
+                for n in list(self._link_notes)]
+
+    def _note_log(self, event: str, **data) -> None:
+        try:
+            self.engine.session.log(event, **data)
+        except Exception:
+            pass
+
+    def set_skill(self, nid: str, on: bool) -> tuple[bool, str]:
+        """R618/R632/R634: a note (Skills, Personal or Work) switched on goes with the next message, once, with the text it
+        has now. Off cancels that; a note already in the chat stays. Also while a reply runs."""
+        from . import notes
+        with self.cond:
+            had = next((x for x in self._link_notes if x["id"] == nid), None)
+            sent = had is not None and self._in_chat(had)
+            if not on:
+                if sent:
+                    return False, "this note is already in the chat: start a new chat to leave it out"
+                if had:
+                    self._link_notes = [x for x in self._link_notes if x["id"] != nid]
+                    self._note_log("context_note_off", id=nid)
+            elif not sent:
+                n = notes.get(nid) if notes.valid_id(nid) else None
+                if n is None:
+                    return False, "no such note"
+                if not n["text"].strip():
+                    return False, "this note is empty"
+                if len(n["text"]) > NOTE_CTX_MAX:
+                    return False, f"this note is too long to load ({len(n['text'])} of {NOTE_CTX_MAX} characters)"
+                why = self._skill_fits(n["text"], [x for x in self._pending() if x["id"] != nid])
+                if why:
+                    return False, why
+                snap = {"id": n["id"], "title": n["title"], "text": n["text"]}
+                self._link_notes = [x for x in self._link_notes if x["id"] != nid] + [snap]
+                self._note_log("context_note", **snap)
+        self._emit_skills()
+        return True, ""
+
+    def _skill_fits(self, text: str, others: list[dict]) -> str:
+        try:
+            st = self.engine.context_stats()
+            used, limit = int(st.used or 0), int(st.limit or 0)
+        except Exception:
+            return ""
+        need = service.estimate_tokens(text)
+        room = int(limit * 0.9) - used - sum(service.estimate_tokens(n["text"]) for n in others)
+        return f"this note needs about {need} tokens but only {max(room, 0)} are left in the context" if limit and need > room else ""
+
+    def _default_skills(self) -> None:
+        """R618: a new chat starts with the skills marked "on by default", each only if it fits."""
+        from . import notes
+        for row in notes.listing(kind="skills"):
+            if row["default"]:
+                n = notes.get(row["id"])
+                if n and n["text"].strip() and len(n["text"]) <= NOTE_CTX_MAX and not self._skill_fits(n["text"], self._link_notes):
+                    snap = {"id": n["id"], "title": n["title"], "text": n["text"]}
+                    self._link_notes.append(snap)
+                    self._note_log("context_note", **snap)
 
     def load_note(self, nid: str, new_chat: bool) -> tuple[bool, str]:
         """R460: a page opened as `/?note=<id>` loads that note into a chat at once, before any message:
@@ -556,19 +725,11 @@ class WebSession:
             ok, why = self.new_chat()
             if not ok:
                 return False, why
-        if not self._claim():
-            return False, "a turn is running \u2014 stop it first"
-        try:
-            snap = {"id": n["id"], "title": n["title"], "text": n["text"][:NOTE_CTX_MAX]}
-            self._link_notes = [x for x in self._link_notes if x["id"] != snap["id"]] + [snap]
-            self._context_rule()
-            try:
-                self.engine.session.log("context_note", **snap)
-            except Exception:
-                pass
-        finally:
-            self._release()
-        self.emit("notify", text=f"note \u201c{n['title'] or 'Untitled'}\u201d loaded as context: Aurora has it from your next message")
+        ok, why = self.set_skill(nid, True)
+        if not ok:
+            return False, why
+        self.emit("notify", text=f"note \u201c{n['title'] or 'Untitled'}\u201d goes with your next message" if not self._in_chat(
+            next((x for x in self._link_notes if x["id"] == nid), n)) else f"note \u201c{n['title'] or 'Untitled'}\u201d is already in this chat")
         return True, ""
 
     def send(self, text: str, images: list | None = None, client_id: str | None = None,
@@ -606,6 +767,11 @@ class WebSession:
                 return False, why
             shown = _chips_line([("File" if n.get("kind") == "file" else "Note", n["title"]) for n in notes]) + "\n" + text
             text = "".join(_block(n) for n in notes) + text
+        pend = [] if self.busy else [n for n in self._pending() if _ctx_block(n) not in text]   # R634
+        if pend:
+            why = self._notes_fit(pend + (notes or []))
+            if why:
+                return False, why + " (or switch some notes off)"
         with self.cond:
             if client_id and client_id in self._sent_ids:   # R415 (bug 1): checked again with the accept, so two
                 return True, "duplicate"                    # resends racing in can never both run
@@ -621,7 +787,6 @@ class WebSession:
                 pos = 0
                 self.busy = True
                 self._stop = False
-                self._cleared = False
             if client_id:
                 self._sent_ids[client_id] = None
                 while len(self._sent_ids) > MAX_SENT_IDS:
@@ -630,14 +795,20 @@ class WebSession:
             self.emit("queued", text=shown, position=pos, images=len(images))
             return True, ""
         self.busy_client = client_id     # R458 (#22): which page started the running turn
+        text, shown = self._attach(text, shown)
         self.emit("user", text=shown, images=len(images), client=client_id or "")
+        if self._sending:
+            self._emit_skills()
         threading.Thread(target=self._turn, args=(text, images, temperature), daemon=True).start()
         return True, ""
 
     def _start_queued(self, nxt: tuple) -> None:
         self.busy_client = nxt[4] if len(nxt) > 4 else None
-        self.emit("user", text=nxt[2], images=len(nxt[1]), client=self.busy_client or "")
-        threading.Thread(target=self._turn, args=(nxt[0], nxt[1], nxt[3]), daemon=True).start()
+        text, shown = self._attach(nxt[0], nxt[2])
+        self.emit("user", text=shown, images=len(nxt[1]), client=self.busy_client or "", **({"queued": nxt[2]} if shown != nxt[2] else {}))
+        if self._sending:
+            self._emit_skills()
+        threading.Thread(target=self._turn, args=(text, nxt[1], nxt[3]), daemon=True).start()
 
     def cancel_queued(self, position, text) -> tuple[bool, str]:
         """R418 (I2): drop one waiting message. `text` must match what the page shows at that place, so a queue
@@ -649,6 +820,41 @@ class WebSession:
                 return False, "that message is no longer waiting"
             del self._queue[position - 1]
         self.emit("queue_cancel", position=position, text=text)
+        return True, ""
+
+    def _queued_at(self, position, text) -> bool:
+        """With self.cond held: the message the page names is still waiting there."""
+        return (isinstance(position, int) and not isinstance(position, bool) and isinstance(text, str)
+                and 1 <= position <= len(self._queue) and self._queue[position - 1][2] == text)
+
+    def edit_queued(self, position, text, new) -> tuple[bool, str]:
+        """R621: change the words of one waiting message. One with notes or files attached is refused: what is sent
+        is more than what is shown."""
+        if not isinstance(new, str) or not new.strip():
+            return False, "empty message"
+        new = new.strip()
+        if new.startswith("/") and not service.starts_with_path(new):
+            return False, typed_command_refusal(new)
+        with self.cond:
+            if not self._queued_at(position, text):
+                return False, "that message is no longer waiting"
+            q = self._queue[position - 1]
+            if q[0] != q[2]:
+                return False, "this message has notes or files attached: remove it and send it again"
+            self._queue[position - 1] = (new, q[1], new, *q[3:])
+            self.emit("queue_edit", position=position, text=text, new=new)
+        return True, ""
+
+    def send_queued_now(self, position, text) -> tuple[bool, str]:
+        """R621: stop the running reply and answer this waiting message next; the other ones keep waiting.
+        R719: the stopped one goes on right after it."""
+        with self.cond:
+            if not self._queued_at(position, text):
+                return False, "that message is no longer waiting"
+            self._queue.insert(0, self._queue.pop(position - 1))
+            self._stop = self._pushed = True
+            self.emit("queue_first", position=position, text=text)
+        self.answer(None, "s")
         return True, ""
 
     def _notes_fit(self, notes: list) -> str:
@@ -666,16 +872,23 @@ class WebSession:
             return f"the attached notes/files need about {need} tokens but only {max(room, 0)} are left in the context: compact, start a new chat or attach less"
         return ""
 
-    def _finish(self, turn: dict | None = None) -> None:
-        """A turn (or a compact) ended: announce it, then start the oldest queued message or go idle."""
+    def _finish(self, turn: dict | None = None, again: tuple | None = None) -> None:
+        """A turn (or a compact) ended: announce it, then start the oldest queued message or go idle. `again`: the
+        turn's own message, to go on with after the one that interrupted it (R719)."""
+        # R392 (bug 16): `done` goes out first; the model probe (up to seconds when the server sleeps) runs after it
+        about = {k: v for k, v in self.state().items() if k in ("model", "context")}
         with self.cond:
+            if again and self._pushed and self._queue:       # still so: a Stop since then means stop
+                self._queue.insert(1, again)
+                self.emit("queued", text=again[2], position=2, images=len(again[1]))
+            self._pushed = False
             nxt = self._queue.pop(0) if self._queue else None   # Stop already emptied the queue; later sends still run
             if nxt is None:
                 self.busy = False
             else:
                 self._stop = False             # R392 (bug 1): a Stop belonged to the turn that just ended
-        # R392 (bug 16): `done` goes out first; the model probe (up to seconds when the server sleeps) runs after it
-        self.emit("done", **{k: v for k, v in self.state().items() if k in ("model", "context")}, **({"turn": turn} if turn else {}))
+            # R688: announced before another send can claim the freed turn, so its `user` never comes before this `done`
+            self.emit("done", **about, **({"turn": turn} if turn else {}))
         if nxt is not None:
             self._start_queued(nxt)
         threading.Thread(target=self._refresh_after, daemon=True).start()
@@ -690,11 +903,12 @@ class WebSession:
     def _turn(self, text: str, images: list | None = None, temperature: float | None = None) -> None:
         fe = WebFrontend(self)
         service.set_secret_prompter(fe.ask_secret)
+        asked = self._asked(text)
         t0 = time.monotonic()
         # R418 (F5): the page's temperature, for this turn only; never written to the model entry or state.yaml
         self.engine.turn_overrides = {"temperature": temperature} if temperature is not None else {}
         try:
-            self._context_rule()
+            self._outputs_rule()          # R688: a retried or queued message may follow a reset or a resume
             self.engine.send(text, fe, images=images)
         except ProviderError as e:
             fe.notify(f"provider error: {e}")
@@ -705,8 +919,23 @@ class WebSession:
             fe.flush()
             fe.check_outputs()
             turn = self._turn_summary(fe, time.monotonic() - t0)
-            self._auto_clear()
-            self._finish(turn)
+            self._make_room(fe)
+            self._sending = set()      # from here the history itself says what the chat holds
+            if self._link_notes:
+                self._emit_skills()
+            self._finish(turn, self._again(text, images, temperature, asked) if fe.cut else None)
+
+    def _asked(self, text: str) -> int:
+        return sum(m.get("role") == "user" and m.get("content") == text for m in self.engine.messages)
+
+    def _again(self, text: str, images: list | None, temperature, asked: int) -> tuple:
+        """R719: the queue entry that goes on with an interrupted message. With nothing produced the engine took the
+        message out of the history again: it is sent as it was. Otherwise the work done is there: go on from it."""
+        _, names, rest = _split_notes(text)
+        if self._asked(text) <= asked:
+            return (text, images or [], f"{names}\n{rest}" if names else text, temperature, self.busy_client)
+        go_on = CONTINUE + rest.removeprefix(CONTINUE)
+        return (go_on, [], go_on, temperature, self.busy_client)
 
     def _turn_summary(self, fe, secs: float) -> dict:
         """R418 (F2): what this one turn cost: tokens in/out over all its model calls, dollars, seconds."""
@@ -719,23 +948,34 @@ class WebSession:
                 pass
         return out
 
-    def _auto_clear(self) -> None:
-        """A full context makes every later turn slower and worse, so a turn that ends at or above
-        AUTO_CLEAR_RATIO wipes the engine's history. The page keeps showing the chat; a note says why."""
+    def _make_room(self, fe) -> None:
+        """R645: a turn that ends at or above FULL_RATIO is compacted when Auto-compact is on, and only said when it
+        is off. This step never drops history without a summary of it."""
         try:
             st = self.engine.context_stats()
-            if not (st.limit and st.used / st.limit >= AUTO_CLEAR_RATIO):
+            if self._stop or not (st.limit and st.used / st.limit >= FULL_RATIO):
                 return
-            self.engine.reset()
-        except Exception:
-            return
-        self._cleared = True
-        self.emit("notify", text=f"context was {round(100 * st.used / st.limit)}% full ({st.used} / {st.limit}): "
-                                 "history cleared, the next message starts fresh")
+            pct = round(100 * st.used / st.limit)
+            full = f"The context is {pct}% full"
+            if not self.engine.auto_compact:
+                fe.notify(f"{full} and Auto-compact is off: nothing was removed. Compact or Clear it in Commands.")
+                return
+            n = self.engine.compact_history(keep_recent_tokens=self.engine.compact_keep_recent_tokens, notify=fe.notify,
+                                            cancel=lambda: self._stop, require_summary=True)
+            if n:
+                fe.notify(f"auto-compact: folded {n} older message(s) — context was at {pct}%")
+            elif not self._stop:
+                fe.notify(f"{full} and the recent messages alone fill it: nothing was removed. Compact or Clear it in Commands.")
+        except service.CompactFailed as e:
+            fe.notify(f"The context is nearly full and could not be summarised ({e}): nothing was removed.")
+        except Exception as e:
+            fe.notify(f"The context is nearly full and compacting failed ({type(e).__name__}: {e}).")
+        finally:
+            fe.flush()
 
     def stop(self) -> None:
         with self.cond:
-            self._stop = True
+            self._stop, self._pushed = True, False
             dropped, self._queue = len(self._queue), []
         if dropped:
             self.emit("queue_cleared", count=dropped)
@@ -772,21 +1012,22 @@ class WebSession:
         rows = service.usage_by_model(self.engine.session.id)
         out = []
         for m, r in rows.items():
-            cost = None
+            cost = provider = None
             try:
                 entry = next((x for x in self.engine.models if x.get("model") == m), None)
+                provider = entry.get("provider") if entry else None
                 if entry is not None:
                     prov = self.engine._provider_for(entry)
                     cost = round(float(prov.cost(m, r.get("billed", r.get("input", 0)), r.get("output", 0), r.get("cached", 0))), 4)
             except Exception:
                 cost = None
             out.append({"model": m, "turns": r.get("turns", 0), "input": r.get("billed", r.get("input", 0)),
-                        "output": r.get("output", 0), "cached": r.get("cached", 0), "cost": cost})
+                        "output": r.get("output", 0), "cached": r.get("cached", 0), "cost": cost, "provider": provider})
         try:
             today = round(float(self.engine.spent_today()), 4)
         except Exception:
             today = None
-        return {"models": out, "session_cost": round(float(getattr(self.engine, "_cost", 0.0)), 4), "today": today,
+        return {"models": out, "session_cost": round(self._chat_cost(float(getattr(self.engine, "_cost", 0.0))), 4), "today": today,
                 "session_budget": float(getattr(self.engine, "session_budget", 0) or 0),
                 "daily_budget": float(getattr(self.engine, "daily_budget", 0) or 0)}
 
@@ -838,8 +1079,6 @@ class WebSession:
                   and isinstance(msgs[i].get("content"), (str, list))), None)
         if k is None:
             self._release()
-            if self._cleared:
-                return False, "the history was cleared when the context filled up: send the message again"
             return False, "nothing to retry yet"
         images = list(msgs[k].get("images") or [])       # R415 (bug 3): a picture message is retried with its pictures
         old = msgs[k].get("content")
@@ -853,20 +1092,33 @@ class WebSession:
                 line, _, text = text.partition("\n")
                 text = text.strip()
             # R415 (B6): keep only the notes/files still named in that line; deleting the line detaches them all
-            prefix = "".join(m.group(0) for m in _NOTE_BLOCK.finditer(prefix) if line and (m.group(2) or "Untitled") in line)
+            was = prefix
+            blocks, left, keep = list(_NOTE_BLOCK.finditer(prefix)), line, set()
+            for title in sorted({m.group(2) or "Untitled" for m in blocks}, key=len, reverse=True):
+                if title in left:       # R636: longest first, so "Work" is not found inside "Workbook"
+                    keep.add(title)
+                    left = left.replace(title, "\0")
+            prefix = "".join(m.group(0) for m in blocks if (m.group(2) or "Untitled") in keep)
+            for n in list(self._link_notes):              # R634: a note detached by the edit is switched off too
+                if _ctx_block(n) in was and _ctx_block(n) not in prefix:
+                    self._link_notes = [x for x in self._link_notes if x["id"] != n["id"]]
+                    self._note_log("context_note_off", id=n["id"])
             text = prefix + (text or body)
         _, names, rest = _split_notes(text)
         shown = f"{names}\n{rest}" if names else text
         del msgs[k:]
+        text, shown = self._attach(text, shown)
         try:
             self.engine.session.log("web_retry", edited=text != old)
         except Exception:
             pass
         with self.cond:
             self._stop = False
+            self.busy_client = None      # R636: not the client of the message before
         kept = len(list(_NOTE_BLOCK.finditer(_split_notes(text)[0])))
         self.emit("retry", edited=text != old, images=len(images), notes=kept)   # R418 (I4): says what went again
         self.emit("user", text=shown, images=len(images))
+        self._emit_skills()
         threading.Thread(target=self._turn, args=(text, images, temperature), daemon=True).start()
         return True, ""
 
@@ -1045,11 +1297,17 @@ class WebSession:
                     if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(raw):
                         return 404, {"error": "no such model entry"}
                     old = raw[i] if isinstance(raw[i], dict) else {}
-                    exp = body.get("expect") or {}
+                    exp = body.get("expect")
+                    exp = exp if isinstance(exp, dict) else {}   # R694: any other JSON value matches no entry
                     if (str(old.get("provider", "")), str(old.get("model", ""))) != (exp.get("provider"), exp.get("model")):
                         return 409, {"error": "config.yaml changed meanwhile; reopen Models"}
                 cur = self.engine.current
                 cur_i = next((k for k, m in enumerate(self.engine.models) if m is cur), None)
+                # R636: the place in the FILE, which a hand edit may have changed since it was loaded
+                same = [k for k, m in enumerate(raw) if isinstance(m, dict) and (m.get("provider"), m.get("model"))
+                        == (cur.get("provider"), cur.get("model"))]
+                if cur_i not in same:
+                    cur_i = same[0] if same else None
                 if op == "delete":
                     if i == cur_i:
                         return 409, {"error": "this is the model in use; switch to another one first"}
@@ -1164,15 +1422,22 @@ class WebSession:
         if not self._claim():
             return False, "a turn is running — stop it first"
         try:
+            old = [n["id"] for n in self._link_notes]
             had_turns = next(iter(self.engine.session.iter_records(events={"user"})), None) is not None
-            self.engine.reset()
+            self.engine.reset(forget=not had_turns)   # R658: the chat being left resumes whole
             self._link_notes = []              # R460: a link's notes belong to the chat they were loaded into
             if had_turns:                      # R377: a chat with turns stays in the list; the next one gets its own session
                 self.engine.session = service.new_session()
+                self._cost_base = (self.engine.session.id, float(getattr(self.engine, "_cost", 0.0)))      # R626
+            else:                              # R618: same (empty) session: its log must not bring the old notes back
+                for nid in old:
+                    self._note_log("context_note_off", id=nid)
+            self._default_skills()
+            # R636: before the slot is given up, or a waiting message starts first and the reset wipes it off the page
+            self.emit("reset")
+            self.emit("session", session=self.engine.session.id)
         finally:
             self._release()
-        self.emit("reset")
-        self.emit("session", session=self.engine.session.id)
         return True, ""
 
     def command(self, name: str) -> tuple[bool, str]:
@@ -1191,16 +1456,20 @@ class WebSession:
             if self.busy:
                 return False, "a turn is already running"
             self.busy = True
+            self._stop = False                 # R647: a Stop from before does not stop this one
         threading.Thread(target=self._compact, daemon=True).start()
         return True, ""
 
     def _compact(self) -> None:
         fe = WebFrontend(self)
         try:
-            n = self.engine.compact_history(notify=fe.notify)
-            fe.notify(f"compacted: {n} messages folded into a summary" if n else "nothing to compact")
-        except ProviderError as e:
-            fe.notify(f"provider error: {e}")
+            n = self.engine.compact_history(notify=fe.notify, cancel=lambda: self._stop, require_summary=True)
+            if n:
+                fe.notify(f"compacted: {n} messages folded into a summary")
+            else:
+                fe.notify("compact stopped: nothing was changed" if self._stop else "nothing to compact")
+        except (service.CompactFailed, ProviderError) as e:
+            fe.notify(f"not compacted, nothing was changed: {e}")
         except Exception as e:
             fe.notify(f"error: {type(e).__name__}: {e}")
         finally:
@@ -1218,24 +1487,41 @@ class WebSession:
             self.busy = True
         try:
             n = self.engine.resume_from(sid)
+            self._cost_base = ("", 0.0)
             self._restore_context_notes()          # R460
+            if n == 0 and self.engine.session.id != sid:
+                return False, "that session has no finished turns to resume"
+            # R636: before the slot is given up (see new_chat)
+            self.emit("reset")
+            self.emit("session", session=self.engine.session.id)
+            hist = self._history()
+            self.emit("history", messages=hist[-MAX_HISTORY:], turns=n)
+            self.emit("notify", text=f"resumed session {sid[:6]}: {n} turn{'' if n == 1 else 's'} restored"
+                      + (f" (showing the last {MAX_HISTORY} messages)" if len(hist) > MAX_HISTORY else ""))
+            self.emit("done", **{k: v for k, v in self.state().items() if k in ("model", "context")})
+            return True, ""
         except Exception as e:
-            n, err = -1, f"{type(e).__name__}: {e}"
+            return False, f"resume failed: {type(e).__name__}: {e}"
         finally:
             self._release()
-        if n < 0:
-            return False, "resume failed: " + err
-        if n == 0 and self.engine.session.id != sid:
-            return False, "that session has no finished turns to resume"
-        self.emit("reset")
-        self.emit("session", session=self.engine.session.id)
-        hist = [{"role": m["role"], "text": str(m.get("content", ""))[:MAX_OUTPUT]}
-                for m in self.engine.messages[-MAX_HISTORY:] if m.get("role") in ("user", "assistant")]
-        self.emit("history", messages=hist, turns=n)
-        self.emit("notify", text=f"resumed session {sid[:6]}: {n} turn{'' if n == 1 else 's'} restored"
-                  + (f" (showing the last {MAX_HISTORY} messages)" if len(self.engine.messages) > MAX_HISTORY else ""))
-        self.emit("done", **{k: v for k, v in self.state().items() if k in ("model", "context")})
-        return True, ""
+
+    def _history(self) -> list:
+        """R689: a resumed chat's messages as the page showed them live: the names of the notes and files a message
+        carried (not their text), the words of a message in parts, and nothing for a step that said nothing."""
+        out = []
+        for m in list(self.engine.messages):
+            role, c = m.get("role"), m.get("content")
+            if role not in ("user", "assistant"):
+                continue
+            text = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict)).strip() if isinstance(c, list) else str(c or "")
+            if role == "user":
+                _, names, rest = _split_notes(text)
+                if names:
+                    text = f"{names}\n{rest}"
+            pics = len(m.get("images") or []) if role == "user" else 0
+            if text.strip():
+                out.append({"role": role, "text": text[:MAX_OUTPUT], **({"images": pics} if pics else {})})
+        return out
 
     def diff(self) -> dict:
         """What the last turn changed (the checkpoint taken before it vs the working tree), read-only."""
@@ -1249,6 +1535,134 @@ class WebSession:
             return {"diff": "", "note": d.strip("[]")}
         return {"diff": d[:MAX_DIFF], "note": "" if d.strip() else "no changes since the last turn started",
                 "cut": len(d) > MAX_DIFF}
+
+    # ── the Commands window (R623, R628) ───────────────────────────────────────────
+    def status(self) -> dict:
+        st = self.state()
+        return {"model": st["model"], "provider": st["provider"], "loaded": st["context"].get("live_model") or "",
+                "limit": st["context"].get("limit") or 0, "used": st["context"].get("used") or 0, "busy": st["busy"],
+                "queued": st["queued"], "sandbox": bool(st["sandbox"].get("active")), "version": st["version"],
+                "auto_compact": bool(self.engine.auto_compact), "compact_pct": self.engine.auto_compact_threshold_pct,
+                "fallback": bool(self.engine.model_fallback), "compactions": st["context"].get("compactions") or 0, "cost": st["context"].get("cost"),
+                "local": st["model"] == "local" or service.provider_is_local(self.engine.cfg, st["provider"]),
+                "empty": not self.engine.messages, "parts": self._context_parts()}
+
+    def _context_parts(self) -> dict:
+        """R652: a local estimate of what fills the context: the instructions, attached notes and files, the talk."""
+        def text_of(c) -> str:
+            if isinstance(c, list):
+                return "\n".join(str(p.get("text", "")) if isinstance(p, dict) else str(p) for p in c)
+            return str(c or "")
+        attached = chat = 0
+        for m in list(self.engine.messages):
+            text = text_of(m.get("content"))
+            pre = _split_notes(text)[0] if m.get("role") == "user" else ""
+            attached += len(pre)
+            chat += len(text) - len(pre) + (len(json.dumps(m["tool_calls"], default=str)) if m.get("tool_calls") else 0)
+        est = service.estimate_tokens_from_chars
+        return {"system": est(len(text_of(self.engine.system))), "attached": est(attached), "chat": est(chat)}
+
+    def _restore_options(self) -> None:
+        try:
+            saved = service.load_state().get("web_options") or {}
+            for k, v in saved.items():
+                self._apply_option(k, v)
+        except Exception:
+            pass
+
+    def _apply_option(self, key, v) -> str:
+        if key in ("auto_compact", "fallback"):
+            if not isinstance(v, bool):
+                return f"{key} must be true or false"
+            setattr(self.engine, "auto_compact" if key == "auto_compact" else "model_fallback", v)
+            return ""
+        if key == "compact_pct":
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 30 <= v <= 95:
+                return "the percentage must be between 30 and 95"
+            self.engine.auto_compact_threshold_pct = float(v)
+            return ""
+        return "unknown option"
+
+    def set_option(self, body: dict) -> tuple[bool, str]:
+        """One setting of the web page only: config.yaml (and its comments) and the terminal are left alone."""
+        if len(body) != 1:
+            return False, "one option at a time"
+        (key, v), = body.items()
+        why = self._apply_option(key, v)
+        if why:
+            return False, why
+        try:
+            service.save_state(web_options={**(service.load_state().get("web_options") or {}), key: v})
+        except Exception:
+            return False, "changed for now, but it could not be saved"
+        return True, ""
+
+    def rewind_list(self) -> dict:
+        return {"folder": os.getcwd(), "busy": self.busy, "checkpoints": service.checkpoints()}
+
+    def rewind_preview(self, cid: str) -> dict | None:
+        if not any(c["id"] == cid for c in service.checkpoints()):
+            return None
+        d = service.diff_since(cid)
+        return {"diff": d[:MAX_DIFF], "cut": len(d) > MAX_DIFF}
+
+    def rewind(self, cid: str) -> tuple[bool, str]:
+        """The terminal's /rewind, to a listed checkpoint only (never any git ref); refused while a turn may be writing."""
+        if not self._claim():
+            return False, "a turn is running — stop it first"
+        try:
+            if not any(c["id"] == cid for c in service.checkpoints()):
+                return False, "no such checkpoint"
+            msg = service.rewind_to(cid)
+        finally:
+            self._release()
+        if not msg.startswith("restored"):
+            return False, msg
+        self.emit("notify", text=msg.replace("(undo with /rewind ", "(to go back, rewind to "))
+        return True, msg
+
+    def side_ask(self, text) -> tuple[bool, str]:
+        """The terminal's /ask: one call, no tools, not part of the chat; works while a reply is running."""
+        if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+            return False, "a question of up to 8000 characters is needed"
+        if not self._ask_lock.acquire(blocking=False):
+            return False, "another side question is still being answered"
+        try:
+            chunks: list[str] = []
+            self._ask_chunks = chunks
+            self._ask_cancel.clear()
+            out = self.engine.quick_ask(text.strip(), chunks.append, cancel=self._ask_cancel.is_set)
+            return True, (out or "").strip() or "".join(chunks).strip() or "(no answer)"
+        except Exception as e:
+            return False, f"no answer: {type(e).__name__}: {e}"[:300]
+        finally:
+            self._ask_lock.release()
+
+    def ask_progress(self) -> dict:
+        return {"running": self._ask_lock.locked(), "text": "".join(list(self._ask_chunks)) if self._ask_lock.locked() else ""}
+
+    def stop_ask(self) -> None:
+        self._ask_cancel.set()
+
+    def chat_text(self) -> str:
+        """R628: the messages and replies of this chat, without tool calls, notes' text or files' text."""
+        said: list = []
+        for r in self.engine.session.iter_records(events={"user", "assistant", "web_retry"}):
+            ev, text = r.get("event"), str(r.get("text") or "")
+            if ev == "web_retry":                 # R690: the replaced prompt and what answered it are not the chat
+                while said and said.pop()[0] != "user":
+                    pass
+                continue
+            if ev == "user":
+                _, names, rest = _split_notes(text)
+                text = "\n".join(x for x in (names, rest) if x)
+            said.append((ev, text.strip()))
+        out, who = [], ""
+        for ev, text in said:
+            if text:
+                out.append(("" if ev == who else ("You:\n" if ev == "user" else "Aurora:\n")) + text)
+                who = ev
+        return "\n\n".join(out)
 
     def undo_preview(self) -> dict:
         kind, paths = service.undo_preview()
@@ -1299,15 +1713,13 @@ def _code_version() -> str:
     return service.version()
 
 
-CTX_START = "\n\n<context-notes>\n"   # R460: the block _context_rule adds to the system prompt
-CTX_END = "\n</context-notes>"
-NOTE_CTX_MAX = 20_000                  # characters sent of each context note; the rest is cut, it is billed every turn
+NOTE_CTX_MAX = 20_000                  # the most characters a note sent to a chat may have
 
 
-def _ctx_part(n: dict) -> str:
-    text = n["text"][:NOTE_CTX_MAX].replace("</context-notes>", "").replace("</note>", "")
-    title = re.sub(r'["<>\r\n]', "", n.get("title") or "")[:200] or "Untitled"    # R519: a title cannot close the tag
-    return f'<note title="{title}">\n{text}\n</note>'
+def _ctx_block(n: dict) -> str:
+    """R634: a switched-on note as it goes in front of a message (R519, R671: see _block)."""
+    title = re.sub(r"[\[\]\r\n]", "", n.get("title") or "")[:200]
+    return _block({"title": title, "text": n["text"][:NOTE_CTX_MAX]})
 
 
 def _context_file() -> str:
@@ -1369,6 +1781,7 @@ class WebFrontend:
         self._buf: list[str] = []
         self._size = 0
         self._timer: threading.Timer | None = None
+        self.cut = False                        # R719: the turn was told to stop
         self.tin = self.tout = 0                # R418 (F2): this turn's tokens
         self._outs = _outputs_snapshot()        # R418 (F4): workspace/outputs when the turn started
 
@@ -1435,7 +1848,9 @@ class WebFrontend:
 
     def notify(self, message: str) -> None:
         self.flush()
-        self.s.emit("notify", text=message)
+        if message.startswith("interrupted") or (message.startswith("stopped") and "secret" not in message):
+            self.cut = True
+        self.s.emit("notify", text=plain_notice(message))
 
     def invalidate_status(self) -> None:
         pass
@@ -1446,7 +1861,10 @@ class WebFrontend:
         self.flush()
         pat, checked = web_check(tool, args)
         if pat:
-            self.s.emit("notify", text=f"denied by the web denylist ({pat}): {tool}")
+            blocked = blocked_command(tool, args)     # R617: the user may run it themselves
+            self.s.emit("notify", text=f"denied by the web denylist ({pat}): {tool}", **({"blocked": blocked, "rule": pat} if blocked else {}))
+            if tool in _COMMAND_TOOLS:
+                return ("n", BLOCKED_REASON)
             return ("n", "blocked by the web denylist: this command is never run from the web page")
         sb = service.sandbox_status()
         unboxed = tool in _COMMAND_TOOLS and sb["wanted"] and not sb["active"]
@@ -1470,4 +1888,5 @@ class WebFrontend:
         return "redact"
 
     def cancelled(self) -> bool:
+        self.cut = self.cut or self.s._stop
         return self.s._stop

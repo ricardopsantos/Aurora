@@ -29,3 +29,4 @@ pub mod bootstrap;
 pub mod pathlike;
 pub mod rewind;
 pub mod rules;
+pub mod spend;

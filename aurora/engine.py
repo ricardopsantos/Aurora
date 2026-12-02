@@ -10,6 +10,7 @@ Swap the UI → write a new Frontend, reuse this Engine unchanged.
 Improve the engine → keep these method signatures, the UI is untouched.
 """
 
+import threading
 import os
 from threading import Lock as _Lock
 import platform
@@ -18,7 +19,6 @@ from pathlib import Path
 
 from . import (
     agent,
-    compact,
     config,
     extensions,
     keystore,
@@ -32,8 +32,9 @@ from . import diagnose
 from .frontend import Frontend
 from .paths import aurora_home, write_text_atomic
 from .providers import make_provider
-from .providers.base import ProviderError, side_completion
+from .providers.base import ProviderError, usage_of
 from .session import Session
+from .turncore import CoreUnavailable
 
 # R156: how much of the window a compaction's INPUT may occupy. The fold has
 # to leave room for the ask's own wrapper, the summary coming back, and the
@@ -53,6 +54,9 @@ _COMPACT_HEADROOM_TOKENS = 4_000
 # point the tail is the context that matters, and the alternative to a short
 # summary is no fold at all.
 _COMPACT_MIN_SUMMARY_TOKENS = 2_000
+# R654: auto-compact with no summary cuts older messages short only from this
+# full; below it the request still fits, so nothing is removed.
+_COMPACT_CLIP_ABOVE_PCT = 95
 
 
 def _base_system() -> str:
@@ -69,7 +73,67 @@ def _base_system() -> str:
         "Use absolute paths or ~ (e.g. ~/Desktop), not guesses relative to "
         "the cwd. If a path doesn't exist, list its parent instead of "
         "concluding you lack access. In shell commands, ALWAYS double-quote "
-        "file paths — they often contain spaces or parentheses.")
+        "file paths — they often contain spaces or parentheses."
+        + _converters_hint())
+
+
+_MAC_APPS = {"soffice": "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+             "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
+
+
+def _find(*names: str) -> str | None:
+    import shutil
+    for n in names:
+        if shutil.which(n):
+            return n
+    return None
+
+
+@__import__("functools").lru_cache(maxsize=None)
+def _system_python_has(*mods: str) -> bool:
+    """Whether the system python3 (the one run_command uses, not Aurora's venv) has every module. Looked up, not imported (R722):
+    importing pandas took 0.4 s and 60 MB at every start."""
+    import subprocess
+    if not _find("python3"):
+        return False
+    try:
+        return subprocess.run(["python3", "-c", "import sys, importlib.util as u; sys.exit(not all(map(u.find_spec, sys.argv[1:])))", *mods], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _converters_hint() -> str:
+    """The document tools found on this machine (install.sh offers them) and how to convert with them, so a model asked
+    for a PDF uses the right one: LibreOffice for office files, a headless browser for HTML (LibreOffice mangles HTML)."""
+    office = _find("soffice", "libreoffice") or (f'"{_MAC_APPS["soffice"]}"' if os.path.exists(_MAC_APPS["soffice"]) else None)
+    browser = (_find("chromium", "chromium-browser", "google-chrome", "google-chrome-stable")
+               or (f'"{_MAC_APPS["chrome"]}"' if os.path.exists(_MAC_APPS["chrome"]) else None))
+    exif = _find("exiftool")
+    out = []
+    if office:
+        out.append(f'Office->PDF: {office} --headless --convert-to pdf --outdir DIR "FILE".')
+    if browser:
+        out.append(f'HTML->PDF (not LibreOffice): {browser} --headless --no-sandbox --user-data-dir=/tmp/aurora-chrome '
+                   '--no-pdf-header-footer --print-to-pdf="OUT.pdf" "FILE.html".')
+    if _find("pdftoppm"):
+        out.append('PDF->PNG: pdftoppm -png -r 110 "IN.pdf" OUT; PDF->text: pdftotext; merge: pdfunite.')
+    if _find("pandoc"):
+        out.append('Markdown->Word/PDF: pandoc IN.md -o OUT.docx.')
+    if _find("magick", "convert"):
+        out.append(f'Resize/compress image: {_find("magick", "convert")} IN -resize 1600x -quality 80 OUT.jpg.')
+    if _find("qpdf"):
+        out.append('PDF pages: qpdf IN.pdf --pages . 2-3 -- OUT.pdf; rotate: qpdf IN.pdf --rotate=+90 OUT.pdf.')
+    if _system_python_has("pandas", "openpyxl"):
+        out.append('Excel/CSV: python3 with pandas + openpyxl (pd.read_excel, df.to_excel).')
+    if _find("qrencode"):
+        out.append('QR code: qrencode -o OUT.png "TEXT".')
+    if _find("ocrmypdf"):
+        out.append('Scanned PDF->searchable: ocrmypdf IN.pdf OUT.pdf.')
+    if _find("ffmpeg"):
+        out.append('Audio/video: ffmpeg -i IN OUT.mp3.')
+    if exif:
+        out.append('Metadata: exiftool "FILE".')
+    return ("\nTools: " + " ".join(out)) if out else ""
 
 
 def _unreachable(err: Exception, url: str = "") -> str:
@@ -87,6 +151,13 @@ def _health_fail(err: Exception, url: str = "") -> dict:
     """R345: a failed health result that also carries WHY, for the panel."""
     return {"ok": False, "detail": _unreachable(err, url),
             "kind": diagnose.classify(err), "url": url}
+
+
+_SPEND_LOCK = threading.Lock()       # R712
+
+
+class CompactFailed(RuntimeError):
+    """R646: `compact_history(require_summary=True)` got no summary, so the history is untouched."""
 
 
 @dataclass
@@ -118,7 +189,7 @@ class ContextStats:
 class Engine:
     def __init__(self, config_path: str, session_id: str | None = None):
         self.cfg = load_config(config_path)
-        self.config_path = config_path            # R499: the Rust core opens the same file
+        self.config_path = config_path            # R499: the core opens the same file
         self.session = Session(session_id)
         # R150e: coerce a YAML null. A bare `models:` line parses as None, and
         # `load_config`'s `cfg.setdefault("models", [])` does NOT replace it —
@@ -138,12 +209,13 @@ class Engine:
             self.cfg["models"] = []
         self.models: list[dict] = self.cfg["models"]
         self.runtime = self.cfg.get("runtime", {})
-        self.max_iterations = int(self.runtime.get("max_iterations", 5))
+        self.extension_warnings: list = []      # R658: a bad number is reported, never a crash at startup
+        self.max_iterations = self._runtime_number("max_iterations", 5, int, lambda v: v > 0, "a positive number")
         self.web = bool(self.runtime.get("web_search", True))
-        self.timeout = float(self.runtime.get("timeout", 300))
+        self.timeout = self._runtime_number("timeout", 300.0, float, lambda v: 0 < v <= 86_400, "between 0 and 86400")
         tools.set_command_timeout(self.timeout)  # run_command honours it too (R90g)
         tools.set_parallel_tools(self.runtime.get("parallel_tools", True))  # R94
-        # R475: `sandbox: all` boxes the terminal's commands too (the web turns its own on in web/server.py)
+        # R475/R606: `sandbox: all` (default) boxes the terminal's commands too (the web turns its own on in web/server.py)
         from . import sandbox as _sandbox
         from .paths import aurora_home as _ah
         self.sandbox_problem = ""
@@ -153,7 +225,11 @@ class Engine:
         # Loaded once per Engine lifetime: an MCP extension's register() may
         # spawn child server processes, which must not happen on every turn.
         self._mcp_manager = None
-        ext_specs, ext_runners, ext_warnings = extensions.discover(self)
+        ext_specs, ext_runners, ext_warnings = extensions.discover(self, user=False)
+        boxed = (_sandbox.mode_from(self.runtime) == "all" and not self.sandbox_problem and _sandbox.platform_tool() == "bwrap"
+                 and self.runtime.get("extension_sandbox") is not False)
+        more = extensions.discover_user(self.cfg, _sandbox.policy_from(self.runtime, str(_ah())) if boxed else None)   # R721
+        ext_specs, ext_runners, ext_warnings = ext_specs + more[0], {**more[1], **ext_runners}, ext_warnings + more[2]
         # R187d: discover() guards import and register(), but this merge used
         # to run bare — so anything it raised escaped Engine construction and
         # Aurora refused to start over one bad extension file. set_extensions
@@ -170,7 +246,9 @@ class Engine:
             tools.set_extensions([], {})
         if self._mcp_manager is not None:
             ext_warnings += [f"mcp: {e}" for e in self._mcp_manager.errors]
-        self.extension_warnings = ext_warnings
+        if self.sandbox_problem:  # R606: never silently unboxed
+            ext_warnings.append(f"sandbox unavailable ({self.sandbox_problem}) — commands run unboxed")
+        self.extension_warnings += ext_warnings
         self.redact_secrets = bool(self.runtime.get("redact_secrets", True))
         self.prompt_cache = bool(self.runtime.get("prompt_cache", True))  # R91
         # R118: silently fold OLDER history once context usage gets close to
@@ -196,7 +274,9 @@ class Engine:
             lambda v: v > 0, "a positive number of tokens")
         # R58: hashes of confirmed false positives (secrets.hash_value) —
         # never the raw values, so config.yaml stays safe to commit/share
-        self.secret_allowlist: set[str] = set(self.runtime.get("secret_allowlist", []))
+        self.secret_allowlist: set[str] = {
+            h for h in (self.runtime.get("secret_allowlist") or []) if isinstance(h, str)} if isinstance(
+            self.runtime.get("secret_allowlist"), list) else set()
         self.secret_session_keep: set[str] = set()      # R329
         self.last_health: dict | None = None            # R330
         self.multiline = bool(self.runtime.get("multiline", False))
@@ -222,8 +302,11 @@ class Engine:
         # the daily cap is persisted in runtime.yaml. `_warned` keeps each 80%
         # warning to once.
         self.session_budget = 0.0
-        self.daily_budget = float(self.runtime.get("daily_budget_usd", 0) or 0)
+        self._reserved = 0.0         # R720: side requests under way
+        self.daily_budget = self._runtime_number("daily_budget_usd", 0.0, float, lambda v: 0 <= v <= 10_000,
+                                                 "0 to 10000")
         self._budget_warned: set[str] = set()
+        self._unwritten: dict[str, float] = {}       # R712: {day: USD} the ledger could not take
         self.headless = False   # R314: set by headless.run — keeps --max-steps binding
         self.system = _base_system()
         self.messages: list[dict] = []
@@ -306,7 +389,8 @@ class Engine:
         name, pkey = st.get("last_model"), st.get("last_provider")
         if not name:
             return None
-        entry = next((m for m in self.models if m.get("model") == name), None)
+        entry = (next((m for m in self.models if m.get("model") == name and m.get("provider") == pkey), None)      # R635
+                 or next((m for m in self.models if m.get("model") == name), None))
         if entry is None and pkey:
             base = next((m for m in self.models
                          if m.get("provider") == pkey), None)
@@ -515,7 +599,7 @@ class Engine:
         raw = self.runtime.get(key, default)
         try:
             val = cast(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.extension_warnings.append(
                 f"config runtime.{key}: {raw!r} is not a number — "
                 f"using {default}")
@@ -575,8 +659,8 @@ class Engine:
         """Other configured models with a usable key, in `config.yaml`'s
         `models:` order — same list `/model`'s picker walks — excluding
         whichever one is current."""
-        cur = self.current.get("model")
-        return [m for m in self.valid_models() if m.get("model") != cur]
+        cur = (self.current.get("provider"), self.current.get("model"))     # R658: `local` on another server is another model
+        return [m for m in self.valid_models() if (m.get("provider"), m.get("model")) != cur]
 
     def valid_models(self) -> list[dict]:
         """Configured models whose provider has a key available (no prompt)."""
@@ -584,20 +668,9 @@ class Engine:
 
     # ── the turn ────────────────────────────────────────────────────────
     def _loop(self, provider, model, cb, tools_enabled, fe):
-        """R499: the turn's loop, on the Rust core when `runtime.core: rust` asks for it and it can."""
-        from . import rustcore
-        if rustcore.wanted(self):
-            why = rustcore.unsupported(self)
-            if why is None:
-                try:
-                    return rustcore.run_turn(self, provider, model, cb, tools_enabled)
-                except (OSError, RuntimeError) as e:
-                    why = f"{e.__class__.__name__}: {e}"
-            if rustcore.explicit(self):     # R508: by default, a turn the Rust core cannot take runs on Python quietly
-                fe.notify(f"· this turn runs on the Python core ({why})")
-            loop = getattr(agent.run_turn, "python_loop", agent.run_turn)    # the real one, if a test routed it (R507)
-            return loop(provider, model, self.messages, self.system, cb, self.max_iterations, tools_enabled)
-        return agent.run_turn(provider, model, self.messages, self.system, cb, self.max_iterations, tools_enabled)
+        """The turn's loop, in the core (turncore). A core that cannot take the turn raises CoreUnavailable: nothing ran."""
+        from . import turncore
+        return turncore.active().run_turn(self, provider, model, cb, tools_enabled)
 
     def _run_turn_with_fallback(self, provider, model, cb, tools_enabled, fe):
         """R162: run the turn; on a hard provider failure and `model_fallback`
@@ -628,7 +701,14 @@ class Engine:
                          + f" — falling back to {entry.get('model')}")
                 self.switch_model(entry)
                 provider = self._provider_for(self.current, interactive=True)
-                provider.extra_body = self.current.get("extra_body") or {}
+                if provider is None:                    # R658: names a provider the config does not define
+                    last_error = ProviderError("its provider is not in config.yaml")
+                    model = entry.get("model", "")
+                    if i == len(candidates) - 1:
+                        raise last_error
+                    continue
+                provider.extra_body = {**(self.current.get("extra_body") or {}), **(getattr(self, "turn_overrides", None) or {})}
+                tools_enabled = self.current.get("tools", True)     # R658: this model's, not the failed one's
                 provider.on_think = self._thinker(fe)   # R421: also kept for the session log
                 provider.notify = fe.notify
                 provider.cache_prompt = self.cache_enabled()
@@ -678,6 +758,9 @@ class Engine:
             return
         self._warn_if_asleep(fe)                  # R343
         provider = self._provider_for(self.current, interactive=True)
+        if provider is None:                      # R658
+            fe.notify(f"provider {self.current.get('provider')!r} is not in config.yaml: /model to pick another model")
+            return
         # R418 (F5): a front end's one-turn overrides (the web page's temperature) go on top of the model entry's
         provider.extra_body = {**(self.current.get("extra_body") or {}), **(getattr(self, "turn_overrides", None) or {})}
         provider.on_think = self._thinker(fe)   # R421: also kept for the session log
@@ -689,7 +772,11 @@ class Engine:
         # R58: scan the prompt BEFORE it enters history/log — both record
         # exactly what gets decided here, so no separate log-side check.
         if self.redact_secrets:
-            matches = secretscan.scan(user_text, self.secret_allowlist)
+            try:
+                matches = secretscan.scan(user_text, self.secret_allowlist)
+            except CoreUnavailable as e:      # R707: unscanned is unsent
+                fe.notify(f"prompt not sent, it could not be checked for secrets: {e}")
+                return
             if matches:
                 decision = self._secret_challenge(fe, "prompt", matches,
                                                   source_text=user_text)
@@ -739,6 +826,7 @@ class Engine:
             steer=None if self.headless else self.take_steer,           # R348
             set_auto_approve=lambda on: setattr(self, "auto_approve", on),   # R348
             budget=self.budget_check,                 # R340
+            spend=lambda i, o, c: self.add_spend(self._provider, self.current.get("model", ""), i, o, c),      # R712
             auto_continue=lambda: self.auto_approve and not self.headless,   # R314
             ask_continue=fe.ask_continue,
             notify=fe.notify,
@@ -747,7 +835,6 @@ class Engine:
             # live number mid-turn, not just at the end; still forwards to
             # the frontend's own on_usage exactly as before
             on_usage=lambda i, o, c=0: self._live_usage(fe, i, o, c),
-            maybe_compact=lambda: self._maybe_auto_compact_mid_turn(fe),
             # R133c: session.py has always claimed approvals were logged; they
             # never were. Every gate outcome now lands in the JSONL, including
             # the allowlisted ones that are never asked about.
@@ -954,28 +1041,39 @@ class Engine:
         # Fail closed, name the kind (never the value — `preview`'s whole
         # job), and point at the path that CAN run the challenge.
         if self.redact_secrets:
-            matches = secretscan.scan(user_text, self.secret_allowlist)
+            try:
+                matches = secretscan.scan(user_text, self.secret_allowlist)
+            except CoreUnavailable as e:
+                return f"[not sent — it could not be checked for secrets: {e}]"
             if matches:
                 return (f"[not sent — {secretscan.preview(matches)} detected. "
                         "A side question can't run the secret challenge: that "
                         "needs the input line, which the running turn owns. "
                         "Send it as a normal prompt once the turn ends.]")
+        state, why = self.budget_check(quiet=True)       # R712: refused over a cap, as a turn is
+        if state == "stop":
+            return f"[not sent — {why}]"
         # a snapshot, taken once: `list()` copies the references, so a
         # concurrent `append` from the worker thread can't change what this
         # request sends, and nothing here can change what that turn sees.
         messages = list(self.messages) + [{"role": "user", "content": user_text}]
         self.session.log("side_ask", text=user_text, model=model)
         try:
-            result = provider.turn(model, messages, self.system, [], on_text,
-                                   cancel or (lambda: False))
-            if (result.input_tokens or result.output_tokens) and \
-                    hasattr(provider, "cost"):
-                self._cost += provider.cost(
-                    model, result.input_tokens, result.output_tokens,
-                    result.cached_input_tokens)
-                if (getattr(provider, "has_pricing", None)
-                        and provider.has_pricing(model)):
-                    self._cost_priced = True
+            sent = len(self.system) + sum(len(str(m.get("content") or "")) for m in messages)
+            expect = provider.cost(model, sent // 4, 0) if hasattr(provider, "cost") else 0.0
+            with _SPEND_LOCK:
+                self._reserved += expect                 # R720: the running turn sees what this will cost
+            thought: list[str] = []
+            provider.on_think = thought.append           # counted, not shown
+            try:
+                result = provider.turn(model, messages, self.system, [], on_text,
+                                       cancel or (lambda: False))
+                # R658: a side question counts against the daily limit
+                self.add_spend(provider, model, *usage_of(result, sent, sum(map(len, thought))))
+            finally:
+                provider.on_think = None
+                with _SPEND_LOCK:
+                    self._reserved -= expect
             self.session.log("side_answer", text=result.text, model=model,
                              input_tokens=result.input_tokens,
                              output_tokens=result.output_tokens,
@@ -1028,8 +1126,8 @@ class Engine:
             # row on screen belongs to the running turn, not to this
             provider.notify = lambda _m: None
             # R254e: was hardcoded False. That is not "neutral" — it drops the
-            # `cache_control` breakpoint off the system prompt, so the base
-            # preamble + AGENTS.md + indexes + every [CORE] doc get billed at
+            # `cache_control` breakpoint off the system prompt, so a long
+            # system prompt gets billed at
             # full rate on EVERY mid-turn question, on exactly the models
             # where that prompt is largest. It reads the same switch `send()`
             # does; the text is byte-identical, so the side request hits the
@@ -1073,15 +1171,7 @@ class Engine:
         only the per-round numbers know which was which."""
         if input_tokens or output_tokens:
             self._used = input_tokens + output_tokens
-            if hasattr(self._provider, "cost"):
-                model = self.current.get("model", "")
-                delta = self._provider.cost(
-                    model, input_tokens, output_tokens, cached_tokens)
-                self._cost += delta
-                self._ledger_add(delta)           # R340
-                if (getattr(self._provider, "has_pricing", None)
-                        and self._provider.has_pricing(model)):
-                    self._cost_priced = True
+            self.add_spend(self._provider, self.current.get("model", ""), input_tokens, output_tokens, cached_tokens)
         on_usage = getattr(fe, "on_usage", None)
         if on_usage is not None:
             on_usage(input_tokens, output_tokens)
@@ -1098,6 +1188,8 @@ class Engine:
         if self.current.get("model") != "local":
             return True, "a remote model needs no waking"
         provider = self._provider_for(self.current, interactive=False)
+        if provider is None:
+            return False, "the model's provider is not in config.yaml"
         prev = getattr(provider, "extra_body", None)
         provider.extra_body = {**(self.current.get("extra_body") or {}), "max_tokens": 1}
         try:
@@ -1140,18 +1232,41 @@ class Engine:
     def _ledger_path(self):
         return aurora_home() / "spend.json"
 
+    def add_spend(self, provider, model: str, input_tokens: int, output_tokens: int, cached: int = 0) -> None:
+        """R712: the one place a reply's usage becomes money, from any thread."""
+        if not (input_tokens or output_tokens) or not hasattr(provider, "cost"):
+            return
+        delta = provider.cost(model, input_tokens, output_tokens, cached)
+        with _SPEND_LOCK:
+            self._cost += delta
+            if getattr(provider, "has_pricing", None) and provider.has_pricing(model):
+                self._cost_priced = True
+        self._ledger_add(delta)                   # R340
+
+    def _ledger_unreadable(self) -> bool:
+        """R712: there is a ledger and it does not say what was spent."""
+        import json
+        try:
+            return not isinstance(json.loads(self._ledger_path().read_text(encoding="utf-8")), dict)
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return True
+
     def _ledger(self) -> dict:
         import json
+        import math
         try:
             d = json.loads(self._ledger_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         # R530: anything but {day: number} reads as empty, never an AttributeError in the budget check
-        return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, (int, float))} if isinstance(d, dict) else {}
+        return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0} if isinstance(d, dict) else {}
 
     def spent_today(self) -> float:
         import datetime
-        return float(self._ledger().get(datetime.date.today().isoformat(), 0.0))
+        day = datetime.date.today().isoformat()
+        return float(self._ledger().get(day, 0.0)) + self._unwritten.get(day, 0.0)
 
     def _ledger_add(self, delta: float) -> None:
         import datetime
@@ -1168,9 +1283,11 @@ class Engine:
                 datetime.date.today() - datetime.timedelta(days=60)).isoformat()}
             led[day] = round(float(led.get(day, 0.0)) + delta, 6)
             try:
+                if self.daily_budget > 0 and self._ledger_unreadable():
+                    raise OSError("unreadable")      # R712: never replaced by one that forgets what was spent
                 write_text_atomic(self._ledger_path(), json.dumps(led))
-            except OSError:
-                pass
+            except OSError:                          # R712: what could not be written still counts, in this process
+                self._unwritten[day] = self._unwritten.get(day, 0.0) + delta
 
     def set_daily_budget(self, usd: float) -> None:
         self.daily_budget = max(0.0, usd)
@@ -1181,10 +1298,16 @@ class Engine:
         self.session_budget = max(0.0, usd)
         self._budget_warned.discard("session")
 
-    def budget_check(self) -> tuple[str, str]:
+    def budget_check(self, quiet: bool = False) -> tuple[str, str]:
         """R340: ("ok"|"warn"|"stop", message). Stop at 100% of either cap,
-        warn once per cap at 80%."""
+        warn once per cap at 80%. `quiet` (a side request) leaves the warning for the next turn."""
         worst = ("ok", "")
+        if self.daily_budget > 0 and self._ledger_unreadable():
+            return ("stop", f"stopped: the daily spend limit cannot be checked: {self._ledger_path()} is unreadable — "
+                            "repair or remove it")
+        if self.session_budget <= 0 and self.daily_budget <= 0:
+            return worst
+        ahead = max(0.0, self._reserved) + self._next_prompt_cost()
         for key, label, spent, cap in (
                 ("session", "session", self._cost, self.session_budget),
                 ("day", "daily", self.spent_today(), self.daily_budget)):
@@ -1193,11 +1316,24 @@ class Engine:
             if spent >= cap:
                 return ("stop", f"stopped: {label} spend limit ${cap:.2f} reached "
                                 f"(${spent:.2f} spent) — /budget to change it")
-            if spent >= 0.8 * cap and key not in self._budget_warned:
+            if spent + ahead > cap:          # R720: the next request's prompt alone would pass it
+                return ("stop", f"stopped: the next request would pass the {label} spend limit ${cap:.2f} "
+                                f"(${spent:.2f} spent) — /budget to change it")
+            if spent >= 0.8 * cap and not quiet and key not in self._budget_warned:
                 self._budget_warned.add(key)
                 worst = ("warn", f"⚠ {spent / cap * 100:.0f}% of the {label} "
                                  f"spend limit (${spent:.2f} of ${cap:.2f})")
         return worst
+
+    def _next_prompt_cost(self) -> float:
+        """R720: what the next request costs at least: the context as it is, at the cache price."""
+        provider, used = self._provider, self._used
+        if not used or not hasattr(provider, "cost"):
+            return 0.0
+        try:
+            return float(provider.cost(self.current.get("model", ""), used, 0, used))
+        except (TypeError, ValueError):
+            return 0.0
 
     def _count_tool_output(self, fe: Frontend, chars: int) -> None:
         """R154 (task 1, second half): a tool result enters history NOW but
@@ -1214,35 +1350,6 @@ class Engine:
         if invalidate is not None:
             invalidate()
 
-    def _maybe_auto_compact_mid_turn(self, fe: Frontend) -> None:
-        """R154 (task 2): the same fold as `_maybe_auto_compact`, but at a
-        round boundary inside a running turn — called by `agent.run_turn` via
-        `AgentCallbacks.maybe_compact` before it builds each request after
-        the first.
-
-        Why this is where it belongs: the failure being fixed is a turn that
-        overflows the window BEFORE it finishes, so nothing that runs after
-        the turn can help. The end-of-turn check (R118) stays as-is for the
-        session that creeps up over many small turns.
-
-        Self-limiting by construction, which is why there's no attempt
-        counter: after a successful fold, everything foldable has become the
-        summary merged into `messages[0]`, so `compact.cut_index` finds no
-        older-than-the-tail region and `compact_history` returns 0 — BEFORE
-        spending a summarization request. A turn whose own recent tail is
-        what blew the window therefore pays for one summarization at most,
-        not one per round."""
-        if not self.auto_compact:
-            return
-        stats = self.context_stats()
-        if not stats.limit or stats.pct < self.auto_compact_threshold_pct:
-            return
-        folded = self.compact_history(
-            keep_recent_tokens=self.compact_keep_recent_tokens, notify=fe.notify,
-            cancel=getattr(fe, "cancelled", None))
-        if folded:
-            fe.notify(f"auto-compact: context was at {stats.pct:.0f}% mid-task "
-                     f"— folded {folded} older message(s) and continued")
 
     def _maybe_auto_compact(self, fe: Frontend) -> None:
         """R118: fold older history once usage crosses
@@ -1257,12 +1364,28 @@ class Engine:
         stats = self.context_stats()
         if not stats.limit or stats.pct < self.auto_compact_threshold_pct:
             return
-        folded = self.compact_history(
-            keep_recent_tokens=self.compact_keep_recent_tokens, notify=fe.notify,
-            cancel=getattr(fe, "cancelled", None))
+        folded = self._auto_fold(fe, stats.pct)
         if folded:
             fe.notify(f"auto-compact: folded {folded} older message(s) — "
                      f"context was at {stats.pct:.0f}%")
+
+    def _auto_fold(self, fe: Frontend, pct: float) -> int:
+        """R654: auto-compact's fold. Returns the number of messages folded
+        into a SUMMARY (0 otherwise, with its own notice when that is news)."""
+        try:
+            n = self.compact_history(
+                keep_recent_tokens=self.compact_keep_recent_tokens, notify=fe.notify,
+                cancel=getattr(fe, "cancelled", None),
+                require_summary=pct < _COMPACT_CLIP_ABOVE_PCT)
+        except CompactFailed:
+            fe.notify("auto-compact: the model gave no summary — nothing was removed "
+                      f"(older messages are cut short only from {_COMPACT_CLIP_ABOVE_PCT}% full)")
+            return 0
+        if n and not self._fold_summarized:
+            fe.notify(f"auto-compact: the model gave no summary — context was at {pct:.0f}%, so "
+                      f"{n} older message(s) were cut short to make the next request fit")
+            return 0
+        return n
 
     def last_response(self) -> str:
         for m in reversed(self.messages):
@@ -1489,20 +1612,23 @@ class Engine:
 
         return cached[0] if cached else None
 
-    def clear(self) -> None:
+    def clear(self, forget: bool = True) -> None:
         self.messages = []
         self._used = 0
-        self.session.log("clear")
+        # R658: `forget` says resume must not bring back what came before. False when the log is only being left
+        # behind (the web's New Chat), whose chat has to resume whole.
+        self.session.log("clear", **({"forget": True} if forget else {}))
 
-    def reset(self, cwd: str = ".") -> None:
+    def reset(self, cwd: str = ".", forget: bool = True) -> None:
         """/reset: wipe history and restore the bare base system prompt.
         Any project knowledge (e.g. a bootstrap prompt) must be reintroduced
         explicitly — the UI offers to re-run /bootstrap after."""
-        self.clear()
+        self.clear(forget)
         self.system = _base_system()
         self.session.log("reset")
 
-    def compact_history(self, keep_recent_tokens: int = 0, notify=None, cancel=None) -> int:
+    def compact_history(self, keep_recent_tokens: int = 0, notify=None, cancel=None,
+                        require_summary: bool = False) -> int:
         """/compact (R14) and auto-compact (R118): summarize OLDER history
         with the CURRENT model and carry only the summary — a flatten barely
         shrinks anything, so it is the fallback, not the mechanism.
@@ -1525,134 +1651,36 @@ class Engine:
         point; only the recent-tail turns are excluded from what's already
         the fallback path.
 
+        `require_summary` (R646): with no summary from the model, raise
+        `CompactFailed` and change nothing, instead of the clipped flatten.
+
         Returns messages folded away (0 if nothing needed folding)."""
-        n = len(self.messages)
-        if not n:
+        if not self.messages:
             return 0
-        cut = compact.cut_index(self.messages, keep_recent_tokens) \
-            if keep_recent_tokens else n
-        older, recent = self.messages[:cut], self.messages[cut:]
-        if not older:
-            return 0
-        transcript = compact.flatten_history(older)
-        # R156: both the request below and the fallback under it have to FIT.
-        # The case auto-compact exists for is a history already bigger than
-        # the window, so an unclipped summarization request is rejected with
-        # the very `exceed_context_size_error` that triggered the fold, and
-        # the unclipped fallback carries back exactly what it removed — a
-        # "fold" that frees nothing. Budget is a fraction of the real window
-        # so the ask, the reply and the kept tail all still fit; when the
-        # limit isn't known yet (`_context_limit_nonblocking` → 0) fall back
-        # to a figure safe on the smallest local context Aurora targets.
-        # ONE `_provider_for` for both the budget and the request: it is the
-        # call that can raise (no key, no model configured) and the call a
-        # turn is charged for, so asking twice would both double-build the
-        # provider and misreport how many summarizations a fold costs.
-        budget = _COMPACT_INPUT_TOKENS_FALLBACK
-        summary = ""
+        state, why = self.budget_check(quiet=True)       # R712
+        if state == "stop":
+            raise CompactFailed(why)
+        # R706: the core cuts, summarizes and splices; it also writes the `compact` record through the session
+        from . import turncore
         try:
             provider = self._provider_for(self.current)
-            provider.notify = notify
-            limit = self._context_limit_nonblocking(
-                provider, self.current.get("model", ""))
-            if limit:
-                # R158: budget against what the NEXT request actually carries,
-                # not against the window alone. A flat fraction ignored the two
-                # things sitting beside the summary — the system prompt (~12k
-                # on a bootstrapped session) and the raw tail being kept — so
-                # "half the window" could still add up to more than the window.
-                # Size the summary to the room genuinely left over, and keep
-                # the fraction as a ceiling so a huge window doesn't produce an
-                # absurdly long summary.
-                room = (limit
-                        - tokens.estimate_tokens(self.system or "")
-                        - sum(tokens.estimate_tokens(str(m.get("content", "")))
-                              for m in recent)
-                        - _COMPACT_HEADROOM_TOKENS)
-                budget = max(_COMPACT_MIN_SUMMARY_TOKENS,
-                             min(int(limit * _COMPACT_INPUT_FRACTION), room))
-            ask = ("Summarize this conversation for your own continued use. "
-                   "Keep: decisions made, exact file paths and commands, open "
-                   "tasks, constraints the user stated. Drop: pleasantries, "
-                   "superseded attempts, full file dumps. Reply with ONLY the "
-                   "summary.\n\n" + compact.clip_transcript(transcript, budget))
-            # R255: the third instance of the side-completion shape. Here an
-            # empty `result.text` from a thinking model meant the summary
-            # silently fell back to a clipped flatten — the fold happened,
-            # just without the summary it exists to produce.
-            # R562: `cancel` (the turn's Esc) stops the summary request, and a stopped fold folds nothing
-            summary = side_completion(provider, self.current.get("model", ""),
-                                      ask, cancel=cancel)
-        except Exception:
-            pass  # model unreachable → clipped flatten below
-        if cancel is not None and cancel():
+            if provider is None:
+                raise CompactFailed("no model is configured")
+            model = self.current.get("model", "")
+            done = turncore.active().compact(self, provider, model, self._context_limit_nonblocking(provider, model) or 0,
+                                             keep_recent_tokens, require_summary, notify, cancel)
+        except CompactFailed:
+            raise
+        except Exception as e:                # no key, no core, …: the history is untouched
+            raise CompactFailed(str(e) or type(e).__name__) from e
+        if done["failure"]:
+            raise CompactFailed(done["failure"])
+        if not done["folded"]:
             return 0
-        if summary:
-            body = "[Summary of the earlier conversation:]\n\n" + summary
-        else:
-            # clipped, NOT verbatim: this path runs precisely when the model
-            # couldn't be reached, which includes "the window is already
-            # blown", so it is the one that most needs to actually shrink.
-            body = compact.clip_transcript(
-                compact.flattened_as_user_message(older)["content"], budget)
-        if recent and recent[0].get("role") == "user":
-            # bug fix: when recent[0] is a "user" message, prepending a
-            # separate {"role": "user", ...} summary message in front of it
-            # produced two consecutive user turns, which providers that
-            # enforce strict user/assistant alternation (Anthropic-family
-            # models via OpenRouter) reject outright on the next request.
-            # Folding the summary into recent[0]'s own content instead keeps
-            # the sequence strictly alternating.
-            merged_first = dict(recent[0])
-            merged_first["content"] = body + "\n\n" + merged_first.get("content", "")
-            # R154: IN PLACE (`[:]`), not a rebind. `agent.run_turn` is handed
-            # `self.messages` and mutates that same list object for the whole
-            # turn, so once compaction can happen mid-turn, rebinding here
-            # would silently split them: the engine would hold the folded
-            # history while the loop kept appending to — and sending — the
-            # unfolded one, i.e. the compaction would have no effect on the
-            # very requests it exists to shrink.
-            self.messages[:] = [merged_first] + recent[1:]
-        elif recent:
-            # R156: mid-turn, `cut_index` may legally cut at an assistant
-            # message that OPENS a tool round (`is_cut_boundary`). The
-            # summary must NOT be merged into that message's content — it
-            # would put the summary in the assistant's own mouth and sit
-            # beside the `tool_calls` its `tool` results answer. A separate
-            # user message in front of it is both correct and still strictly
-            # alternating (user -> assistant -> tool), which is exactly the
-            # shape the alternation fix above exists to protect.
-            self.messages[:] = [{"role": "user", "content": body}] + recent
-        else:
-            self.messages[:] = [{"role": "user", "content": body}]
-        # the gauge reflects the LAST turn's billed prompt size, which no
-        # longer exists once history is folded — re-estimate from what
-        # actually survives so it (and the >80% /compact hint) drop with it
-        before = self._used
-        # R158: the system prompt counts. `_used` is otherwise set from the
-        # provider's own input_tokens (`_live_usage`), which BILLS the system
-        # prompt — so re-estimating from messages alone silently dropped it
-        # here, and a long `/bootstrap` prompt plus its own tool-driven
-        # project orientation can easily run several thousand tokens. The
-        # gauge then read low, `_maybe_auto_compact_mid_turn` saw headroom
-        # that did not exist, and the next request went out over the limit.
-        # Counting it here keeps the two sources of `_used` measuring the
-        # same thing.
-        self._used = (tokens.estimate_tokens(self.system or "")
-                      + sum(tokens.estimate_tokens(str(m.get("content", "")))
-                            for m in self.messages))
-        # R134a: the whole point of a fold is the drop, and until now the only
-        # record of it was a message COUNT. `/context`'s spine is context
-        # size, so a fold logged without its before/after renders as a gap in
-        # the one place a reader is looking for the descent.
-        # R159: incremented HERE, beside the log record it must agree with —
-        # this is the one point that knows a fold actually happened. Every
-        # early `return 0` above (nothing foldable) correctly skips it.
+        self._fold_summarized = bool(done["summarized"])
+        self._used = int(done["used"] or 0)
         self.compactions += 1
-        self.session.log("compact", folded=len(older), summarized=bool(summary),
-                         kept_recent=len(recent),
-                         used_before=before, used_after=self._used)
-        return len(older)
+        return done["folded"]
 
     def provider_health(self, timeout: float = 4.0) -> dict:
         """Live health of the current model's backend, hard-bounded to
@@ -1742,8 +1770,6 @@ class Engine:
                 return {"ok": True, "detail": "remote API"}
             return {"ok": False, "detail": "no API key set", "kind": "nokey"}
         try:
-            import httpx
-
             from .providers.openai_compat import _is_bare_ip
             base = provider.base_url.removesuffix("/v1")
             # R245: same rule as the provider's own probe — ask the provider
@@ -1756,10 +1782,12 @@ class Engine:
                       if provider.api_key else {})
             # R326: the provider's pooled client (keep-alive + the IPv4/IPv6
             # race), not a bare httpx.get with a fresh TLS handshake per probe
-            if callable(getattr(provider, "_client_for", None)):
-                r = provider._client_for(provider.base_url).get(
+            # R724: which is not httpx for a plain local server
+            if callable(getattr(provider, "_probe_client", None)):
+                r = provider._probe_client(provider.base_url).get(
                     f"{base}/props", headers=headers, timeout=5)
             else:
+                import httpx
                 r = httpx.get(f"{base}/props", headers=headers, timeout=5,
                               verify=not _is_bare_ip(provider.base_url))
             r.raise_for_status()
@@ -1900,9 +1928,22 @@ class Engine:
         current provider. Returns the number of turns restored."""
         past = Session(session_id)
         restored = 0
+        had_any = False
         msgs: list[dict] = []
+        marks: list[tuple] = []        # R665: how things stood before each prompt, for a retry to go back to
         for r in past.iter_records():
             ev, text = r.get("event"), r.get("text", "")
+            if ev == "clear" and r.get("forget"):      # R658: what /clear dropped stays dropped
+                msgs, restored, had_any, marks = [], 0, had_any or restored > 0, []
+                continue
+            if ev == "web_retry" and marks:   # R665: the retried prompt and what followed it are gone
+                had_any = had_any or restored > 0
+                n, last = marks.pop()
+                del msgs[n:]
+                if msgs:
+                    msgs[-1]["content"] = last
+                restored = sum(1 for m in msgs if m["role"] == "user")
+                continue
             if ev not in ("user", "assistant") or not text:
                 continue
             role = ev if ev == "user" else "assistant"
@@ -1917,6 +1958,8 @@ class Engine:
             # via OpenRouter) reject it on the first send after --continue.
             # Merge rather than drop: the earlier prompt is real context the
             # user typed, and losing it silently would be its own surprise.
+            if role == "user":
+                marks.append((len(msgs), msgs[-1]["content"] if msgs else None))
             if msgs and msgs[-1]["role"] == role:
                 msgs[-1]["content"] += "\n\n" + text
                 continue
@@ -1938,7 +1981,7 @@ class Engine:
         # before restoring — the prompt is still in the log for `/context`
         # or a human reading the JSONL, just not replayed into live history
         # where it would never get an answer anyway.
-        had_any = restored > 0
+        had_any = had_any or restored > 0
         if msgs and msgs[-1]["role"] == "user":
             msgs.pop()
             restored -= 1

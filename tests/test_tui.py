@@ -2088,7 +2088,9 @@ def test_bash_command_routes_to_side_inbox_when_main_worker_is_busy(t):
         pipe.send_text("!")
         time.sleep(0.15)
         pipe.send_text("echo hi\r")
-        time.sleep(0.15)
+        end = time.monotonic() + 5              # a loaded machine needs more than a fixed sleep
+        while t._side_inbox.empty() and time.monotonic() < end:
+            time.sleep(0.02)
         assert t._inbox.qsize() == 0            # NOT queued behind the turn
         # R253: the side inbox carries a (kind, payload) tag — a bash
         # command can itself start with `/` or `!`, so no prefix character

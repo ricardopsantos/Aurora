@@ -58,7 +58,6 @@ class _FE:
 
 
 def _turn(tmp_path, monkeypatch, aurora_rs, core, steps, tools=True):
-    monkeypatch.setenv("AURORA_CORE", core)
     monkeypatch.setenv("AURORA_RS", aurora_rs)
     (tmp_path / core).mkdir(exist_ok=True)
     e = _mk_engine(tmp_path / core, monkeypatch)
@@ -69,10 +68,9 @@ def _turn(tmp_path, monkeypatch, aurora_rs, core, steps, tools=True):
     fe = _FE()
     try:
         e.send("please write the note", fe)
-        assert (core == "rust") == (getattr(e, "_rust_core", None) is not None)
+        assert e._rust_core is not None
     finally:
         if getattr(e, "_rust_core", None):
-            assert core == "rust"
             e._rust_core.close()
     recs = [json.loads(x) for f in sorted((tmp_path / core / "home" / "sessions").glob("*.jsonl"))
             for x in f.read_text().splitlines()]
@@ -84,25 +82,21 @@ def _shape(recs):
     return [{k: r[k] for k in keep if k in r} for r in recs if r.get("event") in ("user", "tool", "assistant", "approval")]
 
 
-def test_same_history_records_and_system_prompt_on_both_cores(tmp_path, monkeypatch, aurora_rs):
-    got = {}
-    for core in ("python", "rust"):
-        note = tmp_path / core / "note.txt"
-        steps = [TurnResult(text="", tool_calls=[ToolCall("c1", "write_file", {"path": str(note), "content": "hi\n"})],
-                            stop_reason="tool_use", input_tokens=10, output_tokens=2),
-                 TurnResult(text="Wrote it.", stop_reason="end", input_tokens=20, output_tokens=3)]
-        e, prov, fe, recs = _turn(tmp_path, monkeypatch, aurora_rs, core, steps)
-        assert note.read_text() == "hi\n"
-        msgs = [{k: v for k, v in m.items() if k != "content" or m["role"] != "tool"} for m in e.messages]
-        rows = json.loads(json.dumps(_shape(recs)).replace(str(tmp_path / core), "<T>"))
-        got[core] = (msgs and [m["role"] for m in msgs], rows, prov.seen, "".join(fe.text))
-    assert got["python"][0] == got["rust"][0] == ["user", "assistant", "tool", "assistant"]
-    assert got["python"][1] == got["rust"][1]
-    py_seen, rs_seen = got["python"][2], got["rust"][2]
-    assert [s["roles"] for s in py_seen] == [s["roles"] for s in rs_seen]
-    assert py_seen[0]["system"] == rs_seen[0]["system"]          # R506
-    assert py_seen[0]["tools"] == rs_seen[0]["tools"]
-    assert "Wrote it." in got["rust"][3]
+def test_history_records_and_requests_of_a_turn(tmp_path, monkeypatch, aurora_rs):
+    note = tmp_path / "rust" / "note.txt"
+    steps = [TurnResult(text="", tool_calls=[ToolCall("c1", "write_file", {"path": str(note), "content": "hi\n"})],
+                        stop_reason="tool_use", input_tokens=10, output_tokens=2),
+             TurnResult(text="Wrote it.", stop_reason="end", input_tokens=20, output_tokens=3)]
+    e, prov, fe, recs = _turn(tmp_path, monkeypatch, aurora_rs, "rust", steps)
+    assert note.read_text() == "hi\n"
+    assert [m["role"] for m in e.messages] == ["user", "assistant", "tool", "assistant"]
+    rows = _shape(recs)
+    assert [r["event"] for r in rows if r["event"] != "approval"] == ["user", "tool", "assistant"]
+    tool = next(r for r in rows if r["event"] == "tool")
+    assert tool["name"] == "write_file" and tool["args"]["path"] == str(note)
+    assert [len(x["roles"]) for x in prov.seen][1] == len(prov.seen[0]["roles"]) + 2
+    assert prov.seen[0]["system"] and prov.seen[0]["tools"]          # R506
+    assert "Wrote it." in "".join(fe.text)
 
 
 @pytest.mark.parametrize("err", ["local request failed (ConnectError): tcp connect error: Connection refused (os error 111)",

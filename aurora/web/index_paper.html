@@ -91,7 +91,9 @@ main{display:flex;flex-direction:column;gap:var(--sp);flex:1 1 auto;min-height:0
 .msg.md table{border-collapse:collapse;display:block;overflow-x:auto}
 .msg.md th,.msg.md td{border:1px solid var(--line);padding:4px 8px;text-align:left}
 .msg.md th{background:var(--hover)}
+.msg.md th,.msg.md td{overflow-wrap:normal;word-break:normal}   /* R696: a wide table scrolls, its words stay whole */
 .msg.note{color:var(--dim);font-size:var(--fs-secondary);background:none;box-shadow:none;border-style:dashed}
+.msg.note.blocked{text-align:left;white-space:normal}.msg.note.blocked pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.msg.note.blocked .act span{display:inline}
 .msg.err{color:var(--bad)}
 .msg pre{background:var(--hover);border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--sp-half);overflow-x:auto;white-space:pre;margin-top:var(--sp-half)}
 #queue{flex:none;display:flex;flex-direction:column;gap:var(--sp-half);border:1px dashed var(--line);border-radius:var(--r-md);padding:var(--sp-half) var(--sp);color:var(--dim);font-size:var(--fs-secondary);background:var(--panel);max-height:20vh;overflow-y:auto}

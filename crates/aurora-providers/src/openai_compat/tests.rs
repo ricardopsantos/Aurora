@@ -285,3 +285,64 @@ async fn a_read_timeout_is_not_sent_again() {
     let posts = s.requests.lock().unwrap().iter().filter(|(path, _)| path.ends_with("/chat/completions")).count();
     assert_eq!(posts, 1);
 }
+
+/// R2/R223: a one-route JSON server for the live context-window lookup.
+async fn json_server(route: &'static str, body: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let (code, b) = if path == route { ("200 OK", body) } else { ("404 Not Found", "{}") };
+                let _ = sock
+                    .write_all(format!("HTTP/1.1 {code}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len()).as_bytes())
+                    .await;
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn r2_llama_cpp_props_window_only_for_the_local_sentinel() {
+    let url = json_server("/props", r#"{"default_generation_settings": {"n_ctx": 8192}}"#).await;
+    let p = OpenAiCompat::new("l", &json!({"base_url": url}), String::new(), Duration::from_secs(5));
+    assert_eq!(p.live_context_limit("local").await, Some(8192));
+    // a named model behind the same LAN base_url may be a remote one routed by a gateway
+    assert_eq!(p.live_context_limit("qwen3").await, None);
+}
+
+#[tokio::test]
+async fn r223_ollama_window_by_name_from_api_show() {
+    let url = json_server("/api/show", r#"{"model_info": {"general.architecture": "qwen2", "qwen2.context_length": 32768}}"#).await;
+    let p = OpenAiCompat::new("o", &json!({"base_url": url, "type": "ollama"}), String::new(), Duration::from_secs(5));
+    assert_eq!(p.live_context_limit("qwen2.5:7b").await, Some(32768));
+}
+
+#[tokio::test]
+async fn r2_no_window_is_none() {
+    let url = json_server("/props", r#"{}"#).await;
+    let p = OpenAiCompat::new("l", &json!({"base_url": url}), String::new(), Duration::from_secs(5));
+    assert_eq!(p.live_context_limit("local").await, None);
+    let public = OpenAiCompat::new("r", &json!({"base_url": "https://api.example.com/v1"}), String::new(), Duration::from_secs(5));
+    assert_eq!(public.live_context_limit("local").await, None);
+}
+
+// R636: an `error` chunk inside a 200 stream is an error; after text it is kept with a note
+#[tokio::test]
+async fn an_error_chunk_is_not_an_empty_reply() {
+    let boom = json!({"error": {"code": 502, "message": "upstream died"}});
+    let s = serve(vec![sse(std::slice::from_ref(&boom))]).await;
+    let e = turn(&provider(&s.url), &[], &Collect::new(), &CancellationToken::new()).await.unwrap_err();
+    assert!(e.to_string().contains("upstream died"), "{e}");
+    let s = serve(vec![sse(&[delta(json!({"reasoning": "hmm"})), delta(json!({"content": "part"})), boom])]).await;
+    let out = Collect::new();
+    let r = turn(&provider(&s.url), &[], &out, &CancellationToken::new()).await.unwrap();
+    assert!(r.text.starts_with("part\n[stream interrupted"), "{}", r.text);
+    assert_eq!((r.stop_reason.as_str(), r.reasoning_chars), ("interrupted", 3));
+}

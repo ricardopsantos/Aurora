@@ -18,6 +18,8 @@ import atexit
 import collections
 import json
 import os
+import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -130,6 +132,13 @@ class MCPServerError(Exception):
     pass
 
 
+class MCPCancelled(Exception):
+    """R658: the user cancelled the turn during a call; the server itself is fine."""
+
+
+_CANCEL_POLL_S = 0.1
+
+
 def _brief(value, limit: int = 120) -> str:
     """A repr bounded for use in a warning on the status surface — same
     reasoning as `_STDERR_QUOTE_CHARS`: a server that sends something huge
@@ -144,10 +153,14 @@ class MCPServer:
     tools sequentially per turn (MCP tools are never in
     `tools.PARALLEL_SAFE`, so nothing else calls into this concurrently)."""
 
+    timeout = _DEFAULT_TIMEOUT
+
     def __init__(self, name: str, command: str, args: list[str] | None = None,
                 env: dict[str, str] | None = None,
-                timeout: float = _DEFAULT_TIMEOUT):
+                timeout: float = _DEFAULT_TIMEOUT, box=None):
         self.name = name
+        self._restarted = False  # R607: one automatic restart per session
+        self._closed = False
         self.timeout = timeout
         self.tools: list[dict] = []
         # Non-fatal complaints about this server: malformed `tools/list`
@@ -158,6 +171,19 @@ class MCPServer:
         self.warnings: list[str] = []
         self._id = 0
         self._lock = threading.Lock()
+        self._call_lock = threading.Lock()
+        argv, child_env = [command, *(args or [])], _child_env(env)
+        if box is not None:  # R608: `sandbox: true` runs the server inside the command box
+            from . import sandbox as sb
+            argv = sb.argv(box, shlex.join(argv), os.getcwd(), None)
+            child_env = sb.env(child_env)
+        self._spawn_args = (command, argv, child_env)
+        self._spawn()
+
+    def _spawn(self) -> None:
+        """Start the child and shake hands with it (also used by the one restart, R607)."""
+        command, argv, child_env = self._spawn_args
+        name = self.name
         # R126: BINARY pipes with our own line buffering (`self._buf`), not
         # text mode. `select` reports readability of the file DESCRIPTOR,
         # while a TextIOWrapper's `readline()` reads from its own internal
@@ -165,16 +191,19 @@ class MCPServer:
         # `select`, and the deadline loop below would wait out the full
         # timeout on a reply it had already received. See _read_response.
         self._buf = bytearray()
+        self._scanned = 0     # R658: how far _buf is known to hold no newline
         # R153: see _drain_stderr. Created before Popen so the accessors are
         # safe even if the spawn itself fails.
         self._stderr_lines: collections.deque[str] = collections.deque(
             maxlen=_STDERR_KEEP_LINES)
         self._stderr_lock = threading.Lock()
         try:
+            # R658: its own process group, so a teardown reaches what the command started (npx, a shell wrapper)
             self._proc = subprocess.Popen(
-                [command, *(args or [])], stdin=subprocess.PIPE,
+                argv, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                bufsize=0, env=_child_env(env))
+                bufsize=0, env=child_env, start_new_session=True)
+            os.set_blocking(self._proc.stdin.fileno(), False)   # R658: see _write_all
         except OSError as e:
             raise MCPServerError(
                 f"mcp server {name!r}: failed to start {command!r}: {e}") from e
@@ -282,15 +311,28 @@ class MCPServer:
         a real oversized pipe); the test that exists instead proves this
         loop still sends everything given a `write()` that short-writes on
         purpose."""
+        # R658: stdin is non-blocking. A child that stops reading used to block this write for ever; now it gets
+        # `timeout` seconds without progress. Its stdout is read meanwhile: a child blocked writing to a full pipe
+        # never gets back to reading.
+        import select
         view = memoryview(data)
+        deadline = time.monotonic() + self.timeout
         while view:
             n = self._proc.stdin.write(view)
-            if not n:      # 0 or None: nothing written this call, try again
+            if n:
+                view = view[n:]
+                deadline = time.monotonic() + self.timeout
                 continue
-            view = view[n:]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._kill_unresponsive()
+                raise self._fail("timed out sending a request (it is not reading its input)")
+            ready, _, _ = select.select([self._proc.stdout], [self._proc.stdin], [], remaining)
+            if ready:
+                self._read_chunk()
 
     def _send(self, method: str, params: dict | None = None,
-             *, notification: bool = False) -> dict | None:
+             *, notification: bool = False, cancel=None) -> dict | None:
         msg = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             msg["params"] = params
@@ -301,7 +343,7 @@ class MCPServer:
         try:
             self._write_all((json.dumps(msg) + "\n").encode("utf-8"))
             self._proc.stdin.flush()
-        except (BrokenPipeError, ValueError) as e:
+        except (OSError, ValueError) as e:
             # the child already exited (closed(), or crashed on its own) —
             # a plain write/flush error here would otherwise surface as a
             # raw traceback instead of the same MCPServerError every other
@@ -309,9 +351,35 @@ class MCPServer:
             raise self._fail(f"connection closed: {e}") from e
         if notification:
             return None
-        return self._read_response(msg["id"])
+        return self._read_response(msg["id"], cancel)
 
-    def _read_response(self, want_id: int) -> dict:
+    def _read_chunk(self) -> None:
+        chunk = os.read(self._proc.stdout.fileno(), 65536)
+        if not chunk:
+            self._kill_unresponsive()       # R658: alive with stdout closed is dead to us; the next call restarts it
+            raise self._fail("closed the connection")
+        self._buf += chunk
+        # R197: bound the UNPARSED buffer, not just the wait: nothing else caps how much a server may send
+        # before completing a single line.
+        if len(self._buf) > _MAX_RESPONSE_BYTES:
+            self._kill_unresponsive()
+            raise self._fail(
+                f"response exceeded {_MAX_RESPONSE_BYTES} bytes without a "
+                "complete line")
+
+    def _answer(self, msg: dict) -> None:
+        """R658: a request FROM the server. `ping` must be answered (MCP); Aurora offers nothing else."""
+        reply = {"jsonrpc": "2.0", "id": msg["id"]}
+        if msg.get("method") == "ping":
+            reply["result"] = {}
+        else:
+            reply["error"] = {"code": -32601, "message": "method not supported by this client"}
+        try:
+            self._write_all((json.dumps(reply) + "\n").encode("utf-8"))
+        except (OSError, ValueError) as e:
+            raise self._fail(f"connection closed: {e}") from e
+
+    def _read_response(self, want_id: int, cancel=None) -> dict:
         # tolerate stray lines (logging, notifications) that don't carry a
         # matching "id" — only a well-formed matching reply satisfies this.
         #
@@ -347,30 +415,32 @@ class MCPServer:
                     msg = json.loads(line)
                 except ValueError:
                     continue      # stray non-JSON output (logging) — skip
+                if not isinstance(msg, dict):
+                    continue      # R658: valid JSON, not a message
+                if "method" in msg:   # R658: a request or notification from the server, whatever its id
+                    if msg.get("id") is not None:
+                        self._answer(msg)
+                    continue
                 if msg.get("id") == want_id:
                     if "error" in msg:
                         raise self._fail(f"{msg['error']}")
-                    return msg.get("result", {})
+                    result = msg.get("result")
+                    return result if isinstance(result, dict) else {}
                 continue          # a notification or another id — keep reading
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._kill_unresponsive()
                 raise self._fail("timed out waiting for a response")
+            if cancel is not None:          # R658: Esc reaches a running call
+                if cancel():
+                    self._send("notifications/cancelled",
+                               {"requestId": want_id, "reason": "cancelled by the user"}, notification=True)
+                    raise MCPCancelled
+                remaining = min(remaining, _CANCEL_POLL_S)
             ready, _, _ = select.select([self._proc.stdout], [], [], remaining)
             if not ready:
                 continue
-            chunk = os.read(self._proc.stdout.fileno(), 65536)
-            if not chunk:
-                raise self._fail("closed the connection")
-            self._buf += chunk
-            # R197: bound the UNPARSED buffer, not just the wait. Everything
-            # above caps how long a server may take; nothing capped how much
-            # it may send before completing a single line.
-            if len(self._buf) > _MAX_RESPONSE_BYTES:
-                self._kill_unresponsive()
-                raise self._fail(
-                    f"response exceeded {_MAX_RESPONSE_BYTES} bytes without a "
-                    "complete line")
+            self._read_chunk()
             # R187e: the per-read reset below judges liveness by "is data
             # still arriving", which a server can satisfy forever — a
             # notifications/progress loop that never sends the matching reply
@@ -402,9 +472,11 @@ class MCPServer:
         None when the buffer holds no full line yet. Keeping the buffer here
         (rather than inside a TextIOWrapper) is what makes the deadline in
         `_read_response` actually correct — see the note there."""
-        nl = self._buf.find(b"\n")
+        nl = self._buf.find(b"\n", self._scanned)      # R658: never re-scan a long unfinished line
         if nl == -1:
+            self._scanned = len(self._buf)
             return None
+        self._scanned = 0
         line = bytes(self._buf[:nl])
         del self._buf[:nl + 1]
         return line
@@ -422,13 +494,22 @@ class MCPServer:
             except Exception:
                 pass
 
+    def _signal(self, sig) -> None:
+        """R658: to the server's whole process group (see `_spawn`)."""
+        if self._proc.poll() is not None:
+            return                # reaped: its pid may already belong to someone else
+        try:
+            os.killpg(self._proc.pid, sig)
+        except (OSError, TypeError):
+            self._proc.send_signal(sig)
+
     def _kill_unresponsive(self) -> None:
         """A timed-out server gets killed rather than left running — same
         reasoning as tools.py's grep timeout: an unresponsive child left
         alive is a leaked/zombie process, and a future call would just hang
         again waiting on the same wedged process."""
         try:
-            self._proc.kill()
+            self._signal(signal.SIGKILL)
             self._proc.wait(timeout=3)
         except Exception:
             pass
@@ -492,26 +573,45 @@ class MCPServer:
             kept.append(entry)
         self.tools = kept
 
-    def call_tool(self, tool_name: str, arguments: dict) -> str:
-        with self._lock:
-            result = self._send("tools/call",
-                                {"name": tool_name, "arguments": arguments})
+    def _restart_if_dead(self) -> None:
+        """R607: a server that died (killed for a timeout, or crashed) is started again, once, by the NEXT call.
+        The call that failed is never repeated: it may already have had its effect."""
+        if self._closed or self._restarted or self._proc.poll() is None:
+            return
+        self._restarted = True
+        self._close_pipes()
+        self._spawn()
+
+    def call_tool(self, tool_name: str, arguments: dict, cancel=None) -> str:
+        with self._call_lock:         # R658: two callers never restart the same dead server
+            self._restart_if_dead()
+            with self._lock:
+                try:
+                    result = self._send("tools/call",
+                                        {"name": tool_name, "arguments": arguments}, cancel=cancel)
+                except MCPCancelled:
+                    return "[cancelled by user — the server may still finish the call]"
         parts = []
-        for block in result.get("content", []):
+        content = result.get("content")
+        for block in content if isinstance(content, list) else []:    # R658: the server's data, not ours
+            if not isinstance(block, dict):
+                continue
             if block.get("type") == "text":
-                parts.append(block.get("text", ""))
+                text = block.get("text")
+                parts.append(text if isinstance(text, str) else "")
             else:
                 parts.append(f"[{block.get('type', 'unknown')} content]")
         text = "\n".join(parts)
         return f"[mcp tool error: {text}]" if result.get("isError") else text
 
     def close(self) -> None:
+        self._closed = True
         try:
-            self._proc.terminate()
+            self._signal(signal.SIGTERM)
             self._proc.wait(timeout=3)
         except Exception:
             try:
-                self._proc.kill()
+                self._signal(signal.SIGKILL)
                 # R187e: the wait() was missing here, so a child that ignored
                 # SIGTERM got killed and then never reaped — a zombie holding
                 # a process-table slot until Aurora itself exited.
@@ -544,8 +644,9 @@ def _to_aurora_spec(server_name: str, mcp_tool: dict) -> dict:
 
 
 def _make_runner(server: MCPServer, mcp_tool_name: str):
-    def runner(**kwargs):
-        return server.call_tool(mcp_tool_name, kwargs)
+    def runner(_cancel=None, **kwargs):
+        return server.call_tool(mcp_tool_name, kwargs, _cancel)
+    runner.cancellable = True      # R658: tools.run_tool hands it the turn's cancel
     return runner
 
 
@@ -554,13 +655,19 @@ class MCPManager:
     lifetime. `specs()`/`runners()` feed straight into `tools.py` the same
     way `context.py` and the bundled extensions already do."""
 
-    def __init__(self, configs: list[dict]):
+    def __init__(self, configs: list[dict], runtime: dict | None = None):
         self._servers: dict[str, MCPServer] = {}
         # R449: per-server `tools:` allowlist. A server missing from this
         # dict exposes everything it advertises (the old behaviour).
         self._allow: dict[str, set[str]] = {}
         self.errors: list[str] = []
+        if not isinstance(configs, list):
+            self.errors.append("mcp_servers must be a list of servers")
+            configs = []
         for c in configs:
+            if not isinstance(c, dict):     # R658: one bad entry costs only itself
+                self.errors.append(f"skipped a mcp_servers entry that isn't a mapping: {_brief(c)}")
+                continue
             name, command = c.get("name"), c.get("command")
             if not name or not command:
                 self.errors.append(
@@ -572,8 +679,12 @@ class MCPManager:
             # expansion, so a literal path here only ever worked on the
             # machine it was written on. Expand both here so the same
             # command/args can use ~ or $HOME and travel between machines.
+            bad = _bad_entry(c)
+            if bad:
+                self.errors.append(f"{name}: not started — {bad}")
+                continue
             command = os.path.expanduser(os.path.expandvars(command))
-            args = [os.path.expanduser(os.path.expandvars(a))
+            args = [os.path.expanduser(os.path.expandvars(str(a)))
                     for a in (c.get("args") or [])]
             # Rejected BEFORE spawning, not after. `self._servers[name] = ...`
             # silently overwrote the earlier entry, dropping the only
@@ -611,9 +722,13 @@ class MCPManager:
                     f"(want a positive number of seconds), using "
                     f"{_DEFAULT_TIMEOUT:g}s")
                 timeout = _DEFAULT_TIMEOUT
+            box, why = _server_box(c.get("sandbox"), runtime or {})
+            if why:  # R608: asked for a box it cannot have: not started at all
+                self.errors.append(f"{name}: not started — {why}")
+                continue
             try:
                 server = MCPServer(name, command, args, env,
-                                   timeout=timeout)
+                                   timeout=timeout, box=box)
             except Exception as e:
                 # one bad server must never take down the others, or Aurora
                 # itself — same "a tool must not kill the turn" principle
@@ -685,6 +800,32 @@ class MCPManager:
     def close_all(self) -> None:
         for s in self._servers.values():
             s.close()
+
+
+def _bad_entry(c: dict) -> str:
+    """R658: why a `mcp_servers:` entry cannot be started, "" when it can."""
+    if not isinstance(c["name"], str) or not isinstance(c["command"], str):
+        return "`name:` and `command:` must be text"
+    args = c.get("args") or []
+    if not isinstance(args, list) or not all(isinstance(a, (str, int, float)) for a in args):
+        return "`args:` must be a list of text"
+    env = c.get("env") or {}
+    if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+        return "`env:` must map a variable to the name of a stored key"
+    return ""
+
+
+def _server_box(wanted, runtime: dict):
+    """(policy or None, why not): the command box for a server with `sandbox: true` (R608). Fails closed."""
+    if wanted is None or wanted is False:
+        return None, ""
+    if wanted is not True:
+        return None, f"`sandbox:` must be true or false, not {wanted!r}"
+    from . import sandbox
+    from .paths import aurora_home
+    policy = sandbox.policy_from(runtime, str(aurora_home()))
+    ok, why = sandbox.check(policy)
+    return (policy, "") if ok else (None, f"no sandbox on this machine ({why})")
 
 
 def _resolve_env(env_map: dict[str, str]) -> dict[str, str]:

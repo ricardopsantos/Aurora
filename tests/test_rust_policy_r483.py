@@ -1,5 +1,6 @@
 """R483 — the Rust allow/deny matcher answers exactly as `aurora/approve.py`
-does, over a few thousand generated rule/command pairs (Python is the oracle).
+does, over a few thousand generated rule/command pairs (Python's answers are recorded in
+fixtures/policy_r483.json).
 Skipped when cargo is not installed."""
 
 import itertools
@@ -70,16 +71,17 @@ def tree():
     return base
 
 
-def _python(case):
-    tool, args = case["tool"], case["args"]
-    scope = approve.rule_scope(tool, args)
-    return {"allowed": approve.is_allowed(tool, args, case["allow"]), "denied": approve.is_denied(tool, args, case["deny"]),
-            "rule": approve._rule_for(tool, args), "scope": list(scope)}
+GOLDEN = json.loads((ROOT / "tests" / "fixtures" / "policy_r483.json").read_text())
 
 
-def _compare(oracle, cases):
-    want = [_python(c) for c in cases]
+def _compare(oracle, cases, name):
+    """R704: allowed/denied are Python's answers, recorded before its matcher was removed; the rule and its scope
+    are still worked out on both sides (the approval prompt shows them)."""
+    bits = GOLDEN[name].split()
+    assert len(bits) == len(cases)
     got = oracle(cases)
+    want = [{"allowed": b[0] == "1", "denied": b[1] == "1", "rule": approve._rule_for(c["tool"], c["args"]),
+             "scope": list(approve.rule_scope(c["tool"], c["args"]))} for b, c in zip(bits, cases)]
     bad = [(c, w, g) for c, w, g in zip(cases, want, got) if w != g]
     assert not bad, f"{len(bad)} of {len(cases)} differ; first: {json.dumps(bad[0], indent=1)}"
 
@@ -95,7 +97,7 @@ def test_run_command_rules_match_python(oracle):
             cases.append({"tool": "run_command", "args": {"command": cmd}, "allow": {"run_command": rules}, "deny": {"run_command": rules}})
     cases += [{"tool": "run_command", "args": {"command": "git status", "cwd": cwd}, "allow": {"run_command": ["git status"]},
                "deny": {}} for cwd in ("", "/", "/tmp", ".", "~", "sub", str(ROOT), str(ROOT / "aurora"))]
-    _compare(oracle, cases)
+    _compare(oracle, cases, "test_run_command_rules_match_python")
 
 
 def test_path_and_url_rules_match_python(oracle, tree):
@@ -106,10 +108,10 @@ def test_path_and_url_rules_match_python(oracle, tree):
         cases.append({"tool": "web_fetch", "args": {"url": url}, "allow": {"web_fetch": [rule]}, "deny": {"web_fetch": [rule]}})
     cases += [{"tool": "mcp_x_y", "args": {"title": "t"}, "allow": {"mcp_x_y": ["*"]}, "deny": {"mcp_x_y": ["*"]}},
               {"tool": "mcp_x_y", "args": {}, "allow": {}, "deny": {}}]
-    _compare(oracle, cases)
+    _compare(oracle, cases, "test_path_and_url_rules_match_python")
 
 
 def test_wait_until_then_matches_python(oracle):
     cases = [{"tool": "wait_until", "args": {"command": "curl x", "then": then}, "allow": {"wait_until": ["curl x"]},
               "deny": {"run_command": ["echo"], "wait_until": ["rm"]}} for then in ("", "  ", "echo hi", "rm -rf x", "ls")]
-    _compare(oracle, cases)
+    _compare(oracle, cases, "test_wait_until_then_matches_python")

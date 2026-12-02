@@ -41,8 +41,9 @@ In short, Aurora:
   and takes a shadow git snapshot first, so `/rewind` can undo any step;
 - has one `/model` menu for OpenRouter and a local llama.cpp or Ollama server;
   you add a model by pasting its URL;
-- uses prompt caching and runs read-only tool calls in parallel, so a
-  multi-step task doesn't burn tokens;
+- runs read-only tool calls in parallel, works with the backend's prompt
+  caching, and shows the cost and cache hits of every turn (`/cost`,
+  `/context`);
 - runs as a full-screen TUI with streaming Markdown, collapsible thinking
   blocks and mouse support;
 - can resume, export and `/compact` sessions;
@@ -72,15 +73,18 @@ cd Aurora && ./install.sh     # asks for the data folder (default ~/.aurora)
                                # and offers to set up an API key if none is set
 ```
 
-Since Aurora 2.0 the agent loop (model requests, tools, approvals, the sandbox)
+The agent loop (model requests, tools, approvals, the sandbox)
 runs in Rust (`aurora-rs`), behind the same Python screens. `install.sh` builds
-it when a Rust toolchain is installed ([rustup.rs](https://rustup.rs)). Without
-Rust, Aurora runs its Python loop, which does the same. `runtime.core: python`
-in `config.yaml` keeps the Python loop either way.
+it when a Rust toolchain is installed ([rustup.rs](https://rustup.rs)); without
+one, it downloads the prebuilt core for Linux or macOS from the GitHub release
+and checks its SHA-256. With neither it stops and says so: there is no other
+loop (R700). The startup header and `/status` show a `core` line (`rust ·
+aurora-rs built <date> · …`); it turns yellow when the core is missing, is a
+slow debug build, or is older than the Rust sources.
 
 To update, run `git pull`, then `./.venv/bin/pip install -e . -q` if the
-dependencies changed, and `cargo build --release -p aurora-cli` if you use the
-Rust core. `config.yaml` holds providers, models and endpoints.
+dependencies changed, and `cargo build --release -p aurora-cli` to
+rebuild the core. `config.yaml` holds providers, models and endpoints.
 Some checkouts commit a shared one and others ignore it as machine-specific;
 either way, `./install.sh` creates it from `config.yaml.example` if it's
 missing. Keys are never stored in the config. They live in environment
@@ -110,6 +114,7 @@ aurora --classic      # inline REPL instead of the full-screen TUI
 aurora -t "task"      # one-shot, no prompts; exit 0 ok / 1 incomplete / 2 usage error (see --man)
 aurora my-config.yaml # alternate config
 aurora --man          # full man-style manual
+aurora --version      # print the version
 ```
 
 ## Web version (Aurora Lite)
@@ -141,8 +146,8 @@ run tools, so read [SECURITY.md](SECURITY.md) first.
   undo it.
 - Tap the model name to switch models, refresh prices or edit the model list.
   Aurora checks the list before saving and keeps the last 5 versions.
-- A meter shows how full the context is, and the session clears itself at
-  90%.
+- A meter shows how full the context is and what fills it. Compact or clear
+  from the Commands window.
 - Each write and command asks yes, no or stop before it runs. Turn on
   auto-approve in Settings > Chat to run them without asking (the denylist
   and the command sandbox still apply).
@@ -195,28 +200,25 @@ enforces the boundary. To swap the UI (HTML, websocket), implement
 `Frontend`; the engine doesn't change. The full write-up is in
 [documents/ARCHITECTURE.md](documents/ARCHITECTURE.md).
 
-Since Aurora 2.0 the agent loop itself is the Rust workspace in `crates/`
-(`aurora-rs`). The Python front ends drive it over the protocol in
-[documents/CORE_PROTOCOL.md](documents/CORE_PROTOCOL.md), and the Python loop in
-`aurora/` stays as the fallback and as the reference the Rust loop is tested
-against.
+The agent loop, built-in tools, approval rules, secret scanning and compaction
+are the Rust workspace in `crates/` (`aurora-rs`). The Python front ends drive it over the protocol in
+[documents/CORE_PROTOCOL.md](documents/CORE_PROTOCOL.md).
 
 ## Tests
 
 ```bash
-./.venv/bin/python -m pytest -q                      # on the Rust loop (the default)
-AURORA_CORE=python ./.venv/bin/python -m pytest -q   # on the Python loop
+./.venv/bin/python -m pytest -q                      # needs aurora-rs (./install.sh)
 cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-Run the suite on both loops before a change lands; the nightly does the same.
+Run both before a change lands; the nightly does the same.
 If a test changes your real `~/.aurora/allowlist.yaml` or `denylist.yaml`, the
 run fails with `tests changed the real ~/.aurora`. Give every test its own
 `AURORA_HOME`; the guard watches only those two files.
 
 ## Other documents
 
-Everything except this README is in [documents/](documents/):
+The rest of the documentation is in [documents/](documents/):
 
 - [CHANGELOG_TECHNICAL.md](documents/CHANGELOG_TECHNICAL.md): the original
   spec, with requirements R1 to R293, the build plan and the test plan. It's
@@ -242,9 +244,16 @@ Everything except this README is in [documents/](documents/):
 - [CHANGELOG.md](documents/CHANGELOG.md): release notes for people.
 - [bootstrap.example.md](documents/bootstrap.example.md): the default
   bootstrap prompt.
+- [migration/](documents/migration/00-MASTER-PLAN.md): the plan that moved the
+  agent loop to Rust, the feature-parity table and the data-compatibility
+  rules.
+
+At the repo root, [SECURITY.md](SECURITY.md) covers the web page's threat
+model, [CONTRIBUTING.md](CONTRIBUTING.md) how to send a change, and
+[CREDITS.md](CREDITS.md) the services Aurora talks to.
 
 At the repo root, [REQUIREMENTS.md](REQUIREMENTS.md) and the files under
-[requirements/](requirements/) hold the current requirements (up to R583) as
+[requirements/](requirements/) hold the current requirements (up to R710) as
 testable rules. New requirements go there.
 
 The README, the requirements and `ARCHITECTURE.md` must match the code. Any change in behaviour ships with its doc update in the same commit.

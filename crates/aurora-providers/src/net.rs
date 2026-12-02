@@ -60,6 +60,7 @@ mod tests {
         assert!(!is_bare_private_ip("https://box.example.ts.net/v1"));
     }
 
+    // R558
     #[test]
     fn mapped_v6_and_trailing_dots() {
         assert!(is_lan_host("http://[::ffff:192.168.1.5]:8080/v1"));

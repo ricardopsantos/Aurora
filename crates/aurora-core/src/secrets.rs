@@ -4,10 +4,11 @@
 //! pass left alone. Offsets here are byte offsets (Python's are characters);
 //! kinds, matched text and redacted output are identical.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use fancy_regex::Regex;
+use regex::Regex;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,25 +30,35 @@ struct Pattern {
     guard: Option<&'static [&'static str]>,
 }
 
+// R711: `(?-u:\b)`, an ASCII word edge: with Unicode's, a letter or accent of another script glued to a token hid it.
 static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     let p = |name, pat: &str, guard| Pattern { name, re: re(pat), guard };
     vec![
-        p("GUID/UUID", r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", None),
-        p("AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", Some(&["AKIA", "ASIA"])),
-        p("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b", Some(&["ghp_", "gho_", "ghu_", "ghs_", "ghr_"])),
-        p("Slack token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", Some(&["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"])),
-        p("Stripe key", r"\b(?:sk|pk)_live_[A-Za-z0-9]{16,}\b", Some(&["_live_"])),
-        p("OpenAI-style key", r"\bsk-[A-Za-z0-9]{20,}\b", Some(&["sk-"])),
-        p("OpenRouter key", r"\bsk-or-v1-[0-9a-fA-F]{32,}\b", Some(&["sk-or-v1-"])),
-        p("Bearer token", r"\bBearer\s+[A-Za-z0-9\-._~+/]{16,}=*", Some(&["Bearer"])),
-        p("Private key block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----", Some(&["-----BEGIN"])),
+        p("GUID/UUID", r"(?-u:\b)[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?-u:\b)", None),
+        p("AWS access key", r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)", Some(&["AKIA", "ASIA"])),
+        p("GitHub token", r"(?-u:\b)gh[pousr]_[A-Za-z0-9]{36,}(?-u:\b)", Some(&["ghp_", "gho_", "ghu_", "ghs_", "ghr_"])),
+        p("Slack token", r"(?-u:\b)xox[baprs]-[A-Za-z0-9-]{10,}(?-u:\b)", Some(&["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"])),
+        p("Stripe key", r"(?-u:\b)(?:sk|pk)_live_[A-Za-z0-9]{16,}(?-u:\b)", Some(&["_live_"])),
+        // R598: named shapes the entropy fallback only caught by luck
+        p("Anthropic key", r"(?-u:\b)sk-ant-[A-Za-z0-9_-]{20,}", Some(&["sk-ant-"])),
+        p("GitHub fine-grained token", r"(?-u:\b)github_pat_[A-Za-z0-9_]{22,}", Some(&["github_pat_"])),
+        p("Google API key", r"(?-u:\b)AIza[0-9A-Za-z_-]{35}", Some(&["AIza"])),
+        p("JWT", r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", Some(&["eyJ"])),
+        p("OpenAI-style key", r"(?-u:\b)sk-[A-Za-z0-9]{20,}(?-u:\b)", Some(&["sk-"])),
+        p("OpenRouter key", r"(?-u:\b)sk-or-v1-[0-9a-fA-F]{32,}(?-u:\b)", Some(&["sk-or-v1-"])),
+        p("Bearer token", r"(?-u:\b)Bearer[\s\x1c-\x1f]+[A-Za-z0-9\-._~+/]{16,}=*", Some(&["Bearer"])),
+        p("Private key block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----|(?:\s*[A-Za-z0-9+/=]{40,})+)", Some(&["-----BEGIN"])),
+        // R588: `user:password` in a `scheme://user:password@host` URL
+        // R657: group 1 instead of lookaround: lookaround runs on the backtracking engine, whose step limit ended the
+        // scan of a large output with an error, and a secret past that point went to the model in clear
+        p("URL credential", r"://([^\s:/@]+:[^\s/@]+)@", Some(&["://"])),
         p(
             "Env credential",
             concat!(
                 r"(?im)^[ \t]*(?:export[ \t]+)?(?:",
                 r"[A-Za-z0-9_]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Za-z0-9_]*",
                 r"|[A-Za-z0-9_]+PWD[A-Za-z0-9_]*",
-                r"|(?-i:[A-Z0-9_]+PASS|[a-z0-9_]+_pass)(?=[ \t]*=)",
+                r"|(?-i:[A-Z0-9_]+PASS|[a-z0-9_]+_pass)",
                 r")[ \t]*=[ \t]*\S+"
             ),
             None,
@@ -57,7 +68,9 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
 
 static CODE_VALUE: LazyLock<Regex> = LazyLock::new(|| re(r#"^(?:["']{2}|[fFrRbB]["']|None$|True$|False$|null$|\w[\w.]*\()"#));
 static WORD_SEG: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:[a-z]{1,12}|[A-Z][a-z]{0,11}|[A-Z]{1,5}|\d{1,3}[a-z]{0,2})$"));
-static CANDIDATE: LazyLock<Regex> = LazyLock::new(|| re(r"\b[A-Za-z0-9_\-+]{20,}\b"));
+static CANDIDATE: LazyLock<Regex> = LazyLock::new(|| re(r"(?-u:\b)[A-Za-z0-9_\-+]{20,}(?-u:\b)"));
+/// R711: a terminal colour or cursor code; its last letter would glue to a token after it.
+static CSI: LazyLock<Regex> = LazyLock::new(|| re(r"\x1b\[[0-?]*[ -/]*[@-~]"));
 static HEX: LazyLock<Regex> = LazyLock::new(|| re(r"^[0-9a-fA-F]+$"));
 static DATE: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:19|20)\d{2}[-_]?(?:0[1-9]|1[0-2])[-_]?(?:0[1-9]|[12]\d|3[01])(?:_\d{6})?"));
@@ -67,13 +80,13 @@ const ENTROPY_THRESHOLD: f64 = 3.6;
 /// R328: the value half of an `Env credential` hit is source code, not a secret.
 fn is_code_value(line: &str) -> bool {
     let val = line.split_once('=').map_or("", |(_, v)| v).trim();
-    CODE_VALUE.is_match(val).unwrap_or(false)
+    CODE_VALUE.is_match(val)
 }
 
 /// R328: three or more short ordinary words joined by `-` or `_` is a name.
 fn is_word_identifier(token: &str) -> bool {
     let segs: Vec<&str> = token.split(['-', '_']).collect();
-    segs.len() >= 3 && segs.iter().all(|s| WORD_SEG.is_match(s).unwrap_or(false))
+    segs.len() >= 3 && segs.iter().all(|s| WORD_SEG.is_match(s))
 }
 
 /// SHA-256 of a matched value: what the allowlist stores, never the value.
@@ -105,6 +118,9 @@ pub fn scan(text: &str, allowlist: &HashSet<String>) -> Vec<Match> {
     if text.is_empty() {
         return Vec::new();
     }
+    // blanked to the same length, so the offsets hold
+    let plain = CSI.replace_all(text, |c: &regex::Captures| " ".repeat(c[0].len()));
+    let plain = plain.as_ref();
     let mut found: Vec<Match> = Vec::new();
     let mut claimed = vec![false; text.len()];
     let overlaps = |c: &[bool], s: usize, e: usize| c[s..e].iter().any(|b| *b);
@@ -116,8 +132,9 @@ pub fn scan(text: &str, allowlist: &HashSet<String>) -> Vec<Match> {
             }
         }
         // R450 (S2): /proc/<pid>/environ separates entries with NUL; same length, so offsets hold
-        let hay = if pat.name == "Env credential" && text.contains('\0') { text.replace('\0', "\n") } else { text.to_string() };
-        for m in pat.re.find_iter(&hay).flatten() {
+        let hay = if pat.name == "Env credential" && plain.contains('\0') { Cow::Owned(plain.replace('\0', "\n")) } else { Cow::Borrowed(plain) };
+        for c in pat.re.captures_iter(hay.as_ref()) {
+            let Some(m) = c.get(1).or_else(|| c.get(0)) else { continue };
             let (s, e) = (m.start(), m.end());
             if overlaps(&claimed, s, e) {
                 continue;
@@ -130,7 +147,7 @@ pub fn scan(text: &str, allowlist: &HashSet<String>) -> Vec<Match> {
         }
     }
 
-    for m in CANDIDATE.find_iter(text).flatten() {
+    for m in CANDIDATE.find_iter(plain) {
         let (s, e) = (m.start(), m.end());
         let spans: Vec<(usize, usize)> = if !overlaps(&claimed, s, e) {
             vec![(s, e)]
@@ -154,10 +171,10 @@ pub fn scan(text: &str, allowlist: &HashSet<String>) -> Vec<Match> {
         };
         for (cs, ce) in spans {
             let token = &text[cs..ce];
-            if token.is_empty() || HEX.is_match(&token.replace('-', "")).unwrap_or(false) {
+            if token.is_empty() || HEX.is_match(&token.replace('-', "")) {
                 continue;
             }
-            if DATE.is_match(token).unwrap_or(false) || is_word_identifier(token) {
+            if DATE.is_match(token) || is_word_identifier(token) {
                 continue;
             }
             let has = |f: fn(&char) -> bool| token.chars().any(|c| f(&c));
@@ -247,6 +264,39 @@ mod tests {
         assert_eq!(m[0].kind, "High-entropy token");
         assert_eq!(redact("key: aB3xY7qLmZ2pQ8rT5vW9nK1 end", &m), "key: <secret> end");
         assert_eq!(preview(&m, 5), "High-entropy token");
+    }
+
+    #[test]
+    fn a_url_password_is_redacted_but_the_host_stays() {
+        // R588: a short URL password had no shape and too little entropy
+        let t = "DATABASE_URL is postgres://admin:S3cretPw@db:5432/app and http://example.com:8080/x";
+        let m = scan(t, &HashSet::new());
+        assert_eq!(m.iter().map(|m| m.kind).collect::<Vec<_>>(), ["URL credential"]);
+        assert_eq!(redact(t, &m), "DATABASE_URL is postgres://<secret>@db:5432/app and http://example.com:8080/x");
+    }
+
+    #[test]
+    fn named_key_shapes_are_caught_whole() {
+        // R598: Anthropic, GitHub fine-grained, Google and JWT shapes have names (pieces keep literals out of the source)
+        let t = format!(
+            "{}{} {}{} {}{} {}{}",
+            "sk-ant-", "api03-Abc9DefGhiJklMnoPqrStu-x_Y",
+            "github_pat_", "11ABCDEFG0123456789_abcdefghijklmno",
+            "AIza", "SyA1234567890abcdefghijklmnopqrstuv",
+            "eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N"
+        );
+        let k: Vec<&str> = scan(&t, &HashSet::new()).iter().map(|m| m.kind).collect();
+        assert_eq!(k, ["Anthropic key", "GitHub fine-grained token", "Google API key", "JWT"]);
+    }
+
+    #[test]
+    fn a_secret_at_the_end_of_a_large_text_is_still_found() {
+        // R657: the backtracking engine's step limit was reached before the end of a large output
+        for fill in ["word ".repeat(700_000), "line of text\n".repeat(250_000), "x".repeat(3_000_000)] {
+            let t = format!("{fill}\npostgres://admin:S3cretPw@db/x\nMY_API_KEY=hunter2hunter2\nMYAPP_DBPASS=abc\n"); // secret-ok: invented, the scanner test
+            let k: Vec<&str> = scan(&t, &HashSet::new()).iter().map(|m| m.kind).collect();
+            assert_eq!(k, ["URL credential", "Env credential", "Env credential"]);
+        }
     }
 
     #[test]

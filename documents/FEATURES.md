@@ -7,7 +7,7 @@ The full detail behind the feature summary in the [README](../README.md).
 Save a bootstrap prompt once and Aurora offers to run it every time it
 starts. The repo includes a good default,
 [`bootstrap.example.md`](bootstrap.example.md). It reads the README and the
-rules files, loads a project context folder (`.context/`) if there is one,
+rules files, loads an `.agentic_context`-style project folder if there is one,
 checks the git state, and reports a short brief before it touches anything.
 
 ```
@@ -106,10 +106,15 @@ today's rules, and `/allowlist prune` removes them after you confirm.
 
 ## Saving tokens
 
-- Aurora marks the system prompt (your rules, indexes and `[CORE]` docs) as
-  cacheable, so the long preamble isn't billed again on every tool step of
-  every turn. That repeat billing is where a multi-step task spends most of
-  its money. `/cost` shows the cost per model, cache hits included.
+- Every tool step of a turn sends the whole conversation again, and that
+  repeat is where a multi-step task spends most of its money. Backends that
+  cache long prefixes on their own (OpenAI, DeepSeek and others) bill the
+  repeated part at the cached rate. Anthropic models on OpenRouter cache only
+  at an explicit marker, which Aurora puts on the system prompt once it is
+  4 KiB or more (shorter than that, Anthropic won't cache it). Aurora's own
+  system prompt is far shorter, so those models currently get no cache hits.
+  `/cache off` turns the marker off. `/cost` shows the cost per model, cache
+  hits included.
 - The read-only calls in a step (reads, greps, fetches) run at the same
   time instead of one after another. Approvals, ordering and the transcript
   stay the same; only the waiting overlaps.
@@ -143,8 +148,8 @@ call, approval and cache hit rate in one session.
   collapsible thinking blocks, mouse support and drag-to-copy. Plain
   terminals get a classic REPL instead.
 - Keep typing while the model works. Enter queues your line as the next
-  prompt. Ctrl+Enter sends it into the running turn, so you can steer it
-  without stopping it. Typing `stop` cancels the turn.
+  prompt. Ctrl+G, or a click on the note under the queued line, sends it
+  into the running turn, so you can steer it without stopping it. Typing `stop` cancels the turn.
 - The status bar shows the average generation speed (tokens per second).
   A model that keeps repeating the same call is stopped after three rounds.
 - Resume past conversations, export them as Markdown, or `/compact` long ones
@@ -153,7 +158,7 @@ call, approval and cache hit rate in one session.
   already knowing the codebase.
 - [Extensions](EXTENSIONS.md): drop a `.py` file into
   `~/.aurora/extensions/` and its tools become available to the model. It
-  uses the same `SPEC`/`RUNNERS` shape as Aurora's built-in tools. Four
+  uses the same `SPEC`/`RUNNERS` shape as Aurora's built-in tools. Five
   extensions come bundled:
   - `web_search` and `web_fetch`, so the model can look things up instead of
     guessing. `web_fetch` returns readable text.
@@ -162,6 +167,8 @@ call, approval and cache hit rate in one session.
     Aurora's own, behind the same approval prompt.
   - `lint_check`, which runs `ruff` on a Python file the model just wrote
     or edited.
+  - `session_search` and `session_read`, so the model can look up past chats
+    (by default only while a local model is in use).
   - `refresh_model_prices`, which fetches the current price and context size
     of every configured OpenRouter model.
 
@@ -182,6 +189,26 @@ a usage or config error. The session is logged like any other, so
 `--json` prints one JSON object on stdout instead, with `ok`, `exit_code`,
 `reply`, `reasons`, `model`, `session`, `cost_usd`, `context_tokens` and
 `tool_calls`, for scripts and other agents.
+
+### `aurora -t` or `aurora-rs -t` (R717)
+
+Use `aurora -t`: it is the stable interface, for people, scripts, CI and other
+agents. Integrate with its `--json` object and exit codes. `aurora-rs -t` runs
+the same core without Python's engine, and exists to run and test the core
+alone; its options can change.
+
+| | `aurora -t` | `aurora-rs -t` |
+|---|---|---|
+| Approval rules, denylist, secret stop, checkpoints, command sandbox | the core | the same code |
+| Not on the allowlist | denied | denied; `--ask` asks on the terminal |
+| `--yes`, `--max-steps`, `--json`, `--resume`, `--continue`, `-t -` | yes | yes |
+| `--model`, `--provider`, `--config` | no: the saved model, and the config file as an argument | yes |
+| Daily limit | yes | yes, on the same `spend.json` |
+| Exit codes 0, 1, 2 and the `--json` keys | as above | the same; `cost_usd` and `context_tokens` may be `null` or 0 |
+| stdout and stderr | answer, progress | the same |
+| Session log | yes | same format, either can resume |
+
+`tests/test_rust_headless_parity_r717.py` keeps the common part equal.
 
 ## Web version (Aurora Lite)
 
@@ -212,8 +239,9 @@ desktop or a phone. The README has the
   Aurora checks the YAML before saving, keeps the last 5 versions, and never
   shows your keys.
 - Context: the top bar always shows the context meter, the token count and
-  how many times the chat was compacted. A turn that ends with the context
-  90% full starts the next one fresh.
+  how many times the chat was compacted. Tap it for the Context section:
+  usage by part, Compact, Clear and Auto-compact. A turn that ends 90% full
+  is summarised when Auto-compact is on, and only flagged when it is off.
 - Voice: speak your message, or have replies read aloud, with one Language
   setting for both. Voice input needs `ffmpeg` and a whisper server.
 - The page works offline for what's already loaded, can be added to a

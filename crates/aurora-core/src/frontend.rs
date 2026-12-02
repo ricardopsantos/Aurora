@@ -76,4 +76,15 @@ pub trait Frontend: Send + Sync {
     async fn budget(&self) -> Option<(bool, String)> {
         None
     }
+
+    /// Plan mode (R339, R674), asked before every gated call, so that turning it on mid-turn holds: `true` means
+    /// nothing that changes state may run.
+    async fn plan_mode(&self) -> bool {
+        false
+    }
+
+    /// Lines typed mid-turn (R348, R639), taken once per round, with its last tool result.
+    async fn steer(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

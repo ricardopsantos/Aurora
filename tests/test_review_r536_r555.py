@@ -140,7 +140,7 @@ def test_gitcommit_flow(tmp_path):
 
 def test_gitcommit_draft_is_capped(monkeypatch):
     seen = {}
-    monkeypatch.setattr(gitcommit, "side_completion", lambda p, m, ask: seen.setdefault("ask", ask) and "msg")
+    monkeypatch.setattr(gitcommit, "side_completion", lambda p, m, ask, **kw: seen.setdefault("ask", ask) and "msg")
 
     class E:
         current = {"model": "m"}

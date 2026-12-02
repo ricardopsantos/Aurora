@@ -16,7 +16,9 @@ out of its own process.
 - stdout carries nothing else: whatever an extension prints, at import or in a
   call, goes to stderr.
 - The host answers requests one at a time, in order. Close stdin, or send
-  `shutdown`, to stop it; it exits 0.
+  `shutdown`, to stop it; it exits 0. If the process that started it dies, it ends too (R714).
+- Loading has 20 s a file and 38 s together; a file that is not done is skipped with a warning (R721).
+- A client may remember `tools` and start the host at the first call (R723).
 
 ## Methods
 | Method | Params | Result |
@@ -25,6 +27,7 @@ out of its own process.
 | `tools/list` | none | `tools` |
 | `tools/call` | `name`, `arguments` (an object) | `output` (a string: what the model sees), `is_error` (true when the tool raised; `output` is then `[tool error: Type: message]`) |
 | `shutdown` | none | `{}` |
+| `cancel` (a notification: no `id`, no answer) | `id` of a running or waiting `tools/call` | A tool that can stop (an MCP call) ends early and still answers its call. Any other call runs on; a client that cannot wait kills the host and starts a new one for the next call (R660). |
 
 ## Errors
 JSON-RPC errors: `-32700` not JSON, `-32600` not a request (or too large),
@@ -42,7 +45,7 @@ A tool that raises is not a protocol error: it answers `is_error: true`.
   the other extensions still load.
 
 ## Not in version 1
-Streaming output, cancellation of a running call, and calls from the
+Streaming output, forced cancellation of a tool that does not support it, and calls from the
 extension back into Aurora. A later version adds them as new methods; a host
 refuses an `initialize` for a protocol it does not speak, so both sides find
 out at once.

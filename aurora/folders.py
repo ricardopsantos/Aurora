@@ -1,4 +1,4 @@
-# summary: web-only store of hidden chats and chat folders (JSON in AURORA_HOME); never touches the session logs the TUI shares.
+# summary: store (web page, past-chat search) of hidden chats and chat folders (JSON in AURORA_HOME); never touches the session logs the TUI shares.
 """R383: the sidebar's folders and hidden ("deleted") chats, kept beside the session logs, not in them."""
 import json
 import os
@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 
-from ..service import aurora_home, write_text_atomic
+from .paths import aurora_home, write_text_atomic
 
 MAX_NAME = 60
 MAX_FOLDERS = 100
@@ -38,12 +38,15 @@ def _load() -> dict:
         os.replace(_file(), aside)
         problem = f"web-chats.json was damaged: moved to {aside.name}; folders, hidden chats and names start empty"
         d = {}
-    hidden = [h for h in d.get("hidden", []) if isinstance(h, str)]
-    folders = [f for f in d.get("folders", []) if isinstance(f, dict) and isinstance(f.get("id"), str)]
+    def items(v):              # R636: null or a wrong type in a hand-edited file is an empty list
+        return v if isinstance(v, list) else []
+
+    hidden = [h for h in items(d.get("hidden")) if isinstance(h, str)]
+    folders = [f for f in items(d.get("folders")) if isinstance(f, dict) and isinstance(f.get("id"), str)]
     for f in folders:
         f["name"] = str(f.get("name", ""))[:MAX_NAME] or "Folder"
         f["open"] = bool(f.get("open", True))
-        f["chats"] = [c for c in f.get("chats", []) if isinstance(c, str)]
+        f["chats"] = [c for c in items(f.get("chats")) if isinstance(c, str)]
     titles = {k: v[:MAX_NAME] for k, v in (d.get("titles") or {}).items()
               if isinstance(k, str) and isinstance(v, str) and v.strip()} if isinstance(d.get("titles"), dict) else {}
     return {"hidden": hidden, "folders": folders, "titles": titles}
@@ -97,7 +100,7 @@ def set_title(sid: str, name: str) -> None:
 
 
 def create(name: str) -> tuple[str | None, str]:
-    name = name.strip()[:MAX_NAME]
+    name = " ".join(name.split())[:MAX_NAME]      # R687: one line, like a chat's name
     if not name:
         return None, "a folder needs a name"
     with _lock:
@@ -115,7 +118,7 @@ def _folder(d: dict, fid: str):
 
 
 def rename(fid: str, name: str) -> tuple[bool, str]:
-    name = name.strip()[:MAX_NAME]
+    name = " ".join(name.split())[:MAX_NAME]
     if not name:
         return False, "a folder needs a name"
     with _lock:

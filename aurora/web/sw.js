@@ -1,7 +1,7 @@
 // summary: R396 Aurora Web service worker: the page shell and the last sessions/transcripts stay readable offline (R471: the 20 most recently read; deleted chats dropped); live and mutating requests always go to the network.
 'use strict';
 const CACHE = 'aurora-web-v1';
-const SHELL = ['/', '/v1', '/paper', '/manifest.webmanifest', '/favicon.png', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/apple-touch-icon.png'];
+const SHELL = ['/', '/app.js', '/v1', '/paper', '/manifest.webmanifest', '/favicon.png', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/apple-touch-icon.png'];
 // GETs that may be answered from the last good copy when the network is gone. Everything else (the stream,
 // state, every POST) is never cached: a stale "busy" or a replayed action would be wrong, not just old.
 const TRANSCRIPT = /^\/api\/sessions\/[A-Za-z0-9_-]{1,64}$/;
@@ -15,7 +15,7 @@ self.addEventListener('install', e => {
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k))))
-    .then(() => caches.open(CACHE)).then(trimTranscripts).catch(() => {})
+    .then(() => caches.open(CACHE)).then(trimCopies).catch(() => {})
     .then(() => self.clients.claim()));
 });
 
@@ -25,20 +25,34 @@ function offlineCopy(res) {   // the page tells a cached answer from a live one 
 }
 
 const isTranscript = k => TRANSCRIPT.test(new URL(k.url || k, location.origin).pathname);
+// R695: every word typed in a notes search is a different address: only the most recently run searches are kept
+const MAX_SEARCHES = 10;
+const isSearch = k => { const u = new URL(k.url || k, location.origin); return u.pathname === '/api/notes' && !!u.searchParams.get('q'); };
 
-// R471: drop the oldest transcripts over MAX_TRANSCRIPTS (keys come back in the order they were stored)
-async function trimTranscripts(c) {
-  const ts = (await c.keys()).filter(isTranscript);
-  for (const k of ts.slice(0, Math.max(0, ts.length - MAX_TRANSCRIPTS))) await c.delete(k);
+// R471: drop the oldest copies of a kind over its limit (keys come back in the order they were stored)
+async function trim(c, kind, max) {
+  const ks = (await c.keys()).filter(kind);
+  for (const k of ks.slice(0, Math.max(0, ks.length - max))) await c.delete(k);
 }
+async function trimCopies(c) { await trim(c, isTranscript, MAX_TRANSCRIPTS); await trim(c, isSearch, MAX_SEARCHES); }
 
 // Network first, so a deploy or a new message is seen at once when online; the cache only fills gaps.
+// R685: a proxy answering for a server that is down, or a link that hangs, falls back to the kept copy too
+const NET_WAIT = 8000;
 async function networkFirst(req, key) {
   const c = await caches.open(CACHE);
+  let t;
   try {
-    const res = await fetch(req);
+    const ask = fetch(req);
+    const late = new Promise(done => { t = setTimeout(async () => { if (await c.match(key)) done(null); }, NET_WAIT); });
+    const res = await Promise.race([ask, late]);
+    if (!res || res.status === 502 || res.status === 503 || res.status === 504) {
+      const hit = await c.match(key);
+      if (hit) { ask.catch(() => {}); return offlineCopy(hit); }
+      if (!res) return await ask;
+    }
     if (res.ok) {
-      if (isTranscript(key)) { await c.delete(key); await c.put(key, res.clone()); await trimTranscripts(c); }  // R471: re-stored last = newest
+      if (isTranscript(key) || isSearch(key)) { await c.delete(key); await c.put(key, res.clone()); await trimCopies(c); }  // R471: re-stored last = newest
       else await c.put(key, res.clone());
     } else if (res.status === 404) await c.delete(key);    // R471: gone on the server, gone here
     return res;
@@ -46,7 +60,7 @@ async function networkFirst(req, key) {
     const hit = await c.match(key);
     if (hit) return offlineCopy(hit);
     throw err;
-  }
+  } finally { clearTimeout(t); }
 }
 
 // R471: deleting a chat (or a folder of chats) on the page also deletes the offline copies of it

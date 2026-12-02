@@ -4,7 +4,7 @@ cancelled, show output live and their exit code, keep their own history,
 carry directory and environment over, colour their output, and refuse
 programs that need a terminal."""
 
-import os
+from tests import pytools
 import threading
 import time
 
@@ -53,18 +53,18 @@ def test_commands_run_in_bash_not_sh(tmp_path):
 
 @needs_bash
 def test_the_model_run_command_tool_gets_bash_too(tmp_path):
-    out = tools.run_command("arr=(x y); echo ${arr[1]}", cwd=str(tmp_path))
+    out = pytools.run_command("arr=(x y); echo ${arr[1]}", cwd=str(tmp_path))
     assert "y" in out and "not found" not in out
 
 
 @needs_bash
 def test_background_jobs_run_in_bash_too(tmp_path):
-    job = tools._start_background("echo {1..3}", str(tmp_path))
+    job = pytools._start_background("echo {1..3}", str(tmp_path))
     for _ in range(100):
-        if tools._BG_JOBS[job].done:
+        if pytools._BG_JOBS[job].done:
             break
         time.sleep(0.02)
-    assert "1 2 3" in tools.check_command(job)
+    assert "1 2 3" in pytools.check_command(job)
 
 
 # ── #3: live output (runner side) ───────────────────────────────────────────

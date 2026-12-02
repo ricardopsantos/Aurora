@@ -63,8 +63,8 @@ def test_yes_lets_a_gated_call_through(tmp_path, monkeypatch):
 
 def test_denylist_still_wins_over_yes(tmp_path, monkeypatch):
     from aurora import approve
-    monkeypatch.setenv("AURORA_CORE", "python")   # mocks Python's policy; Rust's: test_rust_compat_r482
-    monkeypatch.setattr(approve, "is_denied", lambda *a, **k: True)
+    monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
+    approve.save_deny({"write_file": ["*w.txt"]})
     code, *_ = _run(tmp_path, monkeypatch, [
         TurnResult(text="", tool_calls=[_write_call(tmp_path)], stop_reason="tool_use"),
         TurnResult(text="ok", stop_reason="end")], yes=True)
@@ -80,8 +80,8 @@ def test_step_cap_exits_1(tmp_path, monkeypatch):
 
 def test_allowlisted_gated_call_runs_without_yes(tmp_path, monkeypatch):
     from aurora import approve
-    monkeypatch.setenv("AURORA_CORE", "python")   # mocks Python's policy; Rust's: test_rust_compat_r482
-    monkeypatch.setattr(approve, "is_allowed", lambda *a, **k: True)
+    monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
+    approve.save({"run_command": [], "write_file": ["*w.txt"], "edit_file": []})
     code, out, err, _ = _run(tmp_path, monkeypatch, [
         TurnResult(text="", tool_calls=[_write_call(tmp_path)], stop_reason="tool_use"),
         TurnResult(text="ok", stop_reason="end")])

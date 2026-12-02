@@ -1,6 +1,7 @@
 """Tests for the finishing pieces: skills, engine compact/resume. No
 network — everything local/mocked."""
 
+from tests import pytools
 import textwrap
 
 import pytest
@@ -93,43 +94,10 @@ def test_mdrender_lines(monkeypatch):
     assert r2.render("**raw**") == "**raw**"
 
 
-@pytest.mark.python_loop  # a Python provider object's optional bulk hook; no real provider has one
-def test_agent_flushes_parallel_calls_via_bulk_api(tmp_path):
-    from aurora import agent
-    from aurora.providers.base import ToolCall, TurnResult
-
-    class BulkProvider:
-        extra_body = {}; on_think = None
-        def __init__(self): self.n = 0; self.bulk_called = 0
-        def turn(self, *a, **k):
-            self.n += 1
-            if self.n == 1:
-                return TurnResult(tool_calls=[
-                    ToolCall("1", "read_file", {"path": str(tmp_path / "x")}),
-                    ToolCall("2", "list_dir", {"path": str(tmp_path)})])
-            return TurnResult(text="done")
-        def assistant_message(self, r): return {"role": "assistant", "content": r.text or "…"}
-        def tool_result_message(self, c, o): raise AssertionError("bulk path not used")
-        def tool_results_messages(self, pairs):
-            self.bulk_called += 1
-            return [{"role": "user", "content": [o for _, o in pairs]}]
-
-    (tmp_path / "x").write_text("hi")
-    p = BulkProvider()
-    msgs = [{"role": "user", "content": "go"}]
-    cb = agent.AgentCallbacks(lambda t: None, lambda n, a: None, lambda n, o: None,
-                              lambda t, a, d: "y", lambda i: True,
-                              lambda m: None, lambda: False)
-    t = agent.run_turn(p, "m", msgs, "", cb, 5, True)
-    assert p.bulk_called == 1                  # both results in one flush
-    assert t.billed_input >= 0
-
-
 def test_tool_output_truncated(tmp_path):
-    from aurora import tools
     big = tmp_path / "big.txt"
     big.write_text("x" * 100_000)
-    out = tools.run_tool("read_file", {"path": str(big)})
+    out = pytools.run_tool("read_file", {"path": str(big)})
     assert len(out) < 70_000
     assert "truncated" in out
 

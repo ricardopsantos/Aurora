@@ -1,0 +1,63 @@
+# R602: prebuilt aurora-rs for each release, so ./install.sh needs no Rust toolchain.
+# Runs when a version tag (2.0.2, ...) is pushed, or by hand for an existing tag. Nothing runs on ordinary pushes.
+name: aurora-rs binaries
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach the binaries to (it must exist)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, test: true }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: macos-14, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - run: rustup target add ${{ matrix.target }}
+      - if: matrix.test
+        run: cargo test --locked --workspace
+      - run: cargo build --release --locked -p aurora-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          n="aurora-rs-${{ matrix.target }}.tar.gz"
+          mkdir -p dist
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/$n" aurora-rs
+          cd dist && { sha256sum "$n" 2>/dev/null || shasum -a 256 "$n"; } > "$n.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "Aurora $TAG" --notes "See documents/CHANGELOG.md."
+          gh release upload "$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber

@@ -72,8 +72,8 @@ def test_r418_queue_row_has_a_remove_button_and_turn_line_shows(browser, app):
     page.fill("#text", "hello"); page.click("#go")
     page.wait_for_selector(".msg.reply")
     page.wait_for_selector(".acts")
-    assert page.locator(".acts").inner_text().count("Save as note") == 1
-    page.click(".acts >> text=Save as note"); page.wait_for_selector(".acts >> text=Saved")
+    assert page.locator(".acts").inner_text().count("Save (full chat) as note") == 1
+    page.click(".acts >> text=Save (full chat) as note"); page.wait_for_selector(".acts >> text=Saved")
     assert any(n.get("title") for n in call(app, "/api/notes")[1]["notes"])
     page.evaluate("handle({id: 99990, type: 'queued', text: 'waiting one', position: 1, t: 0})")
     assert page.is_visible("#queue .q-item .qx")

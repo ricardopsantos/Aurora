@@ -1,7 +1,8 @@
 """R466: deleting a chat on the page revokes its share links; expired links are dropped (audit, 2026-11-24)."""
 import time
 
-from aurora.web import folders, shares
+from aurora import folders
+from aurora.web import shares
 from tests.test_web import app, call  # noqa: F401  (fixture)
 from tests.test_web_r418 import _get, _turn
 

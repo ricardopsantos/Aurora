@@ -39,6 +39,7 @@ mod tests {
         assert_eq!(tail("ab", 5), "ab");
     }
 
+    // R561
     #[test]
     fn zero_and_empty_never_panic() {
         assert_eq!(tail("ação", 0), "");

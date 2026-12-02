@@ -28,6 +28,8 @@ Every /api/* needs `Authorization: Bearer $AURORA_WEB_TOKEN`; with no token
 configured the server refuses to start (fails closed).
 """
 
+import functools
+import gzip
 import hashlib
 import hmac
 import json
@@ -45,7 +47,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import service
-from . import attach, export, folders, notes, shares
+from ..service import folders
+from . import attach, export, notes, shares
 from .core import MAX_STREAMS, WebSession
 
 WEB = Path(__file__).parent
@@ -130,6 +133,20 @@ def auth_result(client: str, ok: bool, now: float | None = None, limit: int | No
             v[2] = now + AUTH_LOCK_S
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _scrub(v):
+    """R636: half of an emoji (a lone surrogate) is valid JSON but not text that can be saved, logged or sent."""
+    if isinstance(v, str):
+        return _SURROGATE.sub("\ufffd", v)
+    if isinstance(v, list):
+        return [_scrub(x) for x in v]
+    if isinstance(v, dict):
+        return {_scrub(k): _scrub(x) for k, x in v.items()}
+    return v
+
+
 def _no_constant(name: str):
     raise ValueError(f"{name} is not JSON")
 
@@ -157,6 +174,15 @@ def _static_bytes(path: Path) -> bytes:
     return data
 
 
+GZIP_MIN = 1400            # R687: a reply that fits one packet is sent as it is
+GZIP_TYPES = ("application/json", "application/manifest+json", "text/html", "text/javascript", "text/plain")
+
+
+@functools.lru_cache(maxsize=12)
+def _gzip_kept(body: bytes) -> bytes:
+    return gzip.compress(body, 6, mtime=0)
+
+
 _version: tuple[bytes, str] | None = None
 
 
@@ -172,6 +198,12 @@ def _script_version() -> str:
     v = hashlib.sha256(data).hexdigest()[:12]
     _version = (data, v)
     return v
+
+
+def _words(body: dict, key: str) -> str:
+    """R687: a text field of a request; a missing or null one is empty, never the word "None"."""
+    v = body.get(key)
+    return "" if v is None else str(v)
 
 
 def _temperature(body: dict):
@@ -224,7 +256,7 @@ def _event_bytes(boot: tuple, ev: dict) -> bytes:
             hit = _ev_cache.get(key)
         if hit is not None:
             return hit
-    raw = b"data: " + json.dumps(ev, ensure_ascii=False).encode() + b"\n\n"
+    raw = b"data: " + json.dumps(ev, ensure_ascii=False).encode("utf-8", "replace") + b"\n\n"
     if key[1]:
         with _ev_lock:
             if len(_ev_cache) >= EVENT_CACHE:
@@ -325,10 +357,29 @@ def make_handler(session: WebSession, token: str):
 
         def _send(self, code: int, body: bytes, ctype: str = "application/json", cache: str = "no-store",
                   shared: bool = False) -> None:
+            etag = ""
+            if code == 200 and cache == "no-cache":      # R687: an unchanged page or manifest is not sent again
+                etag = 'W/"' + hashlib.sha256(body).hexdigest()[:16] + '"'
+                if etag in (self.headers.get("If-None-Match") or ""):
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", cache)
+                    self.end_headers()
+                    return
+            sent = body
+            squeeze = len(body) >= GZIP_MIN and ctype.startswith(GZIP_TYPES)
+            if squeeze and re.search(r"\bgzip\b(?!\s*;\s*q=0(?:\.0*)?(?![.\d]))", self.headers.get("Accept-Encoding") or ""):
+                sent = _gzip_kept(body) if cache != "no-store" or ctype.startswith("text/javascript") else gzip.compress(body, 5, mtime=0)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(sent)))
             self.send_header("Cache-Control", cache)
+            if squeeze:
+                self.send_header("Vary", "Accept-Encoding")
+            if sent is not body:
+                self.send_header("Content-Encoding", "gzip")
+            if etag:
+                self.send_header("ETag", etag)
             self.send_header("X-Content-Type-Options", "nosniff")
             if self.close_connection:
                 self.send_header("Connection", "close")
@@ -341,7 +392,7 @@ def make_handler(session: WebSession, token: str):
                 for k, v in HTML_HEADERS:
                     self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(sent)
 
         def _send_file(self, f: Path, ctype: str) -> None:
             """R510: a saved file streamed in 1 MB chunks (never read whole), with one `Range: bytes=a-b` honoured
@@ -353,7 +404,7 @@ def make_handler(session: WebSession, token: str):
             with fh:
                 size = os.fstat(fh.fileno()).st_size
                 start, end, code = 0, size - 1, 200
-                m = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
+                m = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})", (self.headers.get("Range") or "").strip())
                 if m and (m.group(1) or m.group(2)):
                     if m.group(1):
                         start = int(m.group(1))
@@ -378,15 +429,18 @@ def make_handler(session: WebSession, token: str):
                 self.end_headers()
                 fh.seek(start)
                 left = end - start + 1 if size else 0
-                while left > 0:
-                    chunk = fh.read(min(left, attach.STREAM_CHUNK))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    left -= len(chunk)
+                try:
+                    while left > 0:
+                        chunk = fh.read(min(left, attach.STREAM_CHUNK))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):   # R687: a player that seeks drops the line
+                    self.close_connection = True
 
         def _json(self, code: int, obj) -> None:
-            self._send(code, json.dumps(obj, ensure_ascii=False).encode())
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace"))
 
         def _authed(self) -> bool:
             """R454 (#19): a client locked out for too many wrong tokens is refused before its token is checked."""
@@ -438,20 +492,41 @@ def make_handler(session: WebSession, token: str):
             with _big if n > BIG_BODY else _NOLOCK:      # R510: at most BIG_BODIES large bodies in memory at once
                 try:                                 # R518: NaN / Infinity are not JSON; a NaN budget disabled the cap
                     data = json.loads(self.rfile.read(n), parse_constant=_no_constant)
-                except ValueError:
+                except (ValueError, RecursionError):
                     raise BadJson from None
             if not isinstance(data, dict):
                 raise BadJson
-            return data
+            return _scrub(data)
+
+        def _guarded(self, fn, *a):
+            """R636: an error nobody expected is a 500 the page can show and a line in the log, not a dropped connection."""
+            try:
+                return fn(*a)
+            except (ConnectionError, TimeoutError, BadJson):
+                raise
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                self.close_connection = True
+                if not getattr(self, "_started", False):
+                    self._json(500, {"error": f"server error: {type(e).__name__}"})
+
+        def send_response(self, code, message=None):
+            self._started = True
+            super().send_response(code, message)
 
         def do_GET(self):
+            self._started = False
+            return self._guarded(self._get)
+
+        def _get(self):
             url = urlparse(self.path)
             if url.path in ("/v1", "/v1/", "/index.html"):
-                self._send(200, _page(PAGE), "text/html; charset=utf-8")
+                self._send(200, _page(PAGE), "text/html; charset=utf-8", "no-cache")
             elif url.path in ("/paper", "/paper/"):
-                self._send(200, _page(PAGE_PAPER), "text/html; charset=utf-8")
+                self._send(200, _page(PAGE_PAPER), "text/html; charset=utf-8", "no-cache")
             elif url.path in ("/",):
-                self._send(200, _page(PAGE_V2), "text/html; charset=utf-8")
+                self._send(200, _page(PAGE_V2), "text/html; charset=utf-8", "no-cache")
             elif url.path == "/app.js":
                 versioned = parse_qs(url.query).get("v", [""])[0] == _script_version()
                 self._send(200, _static_bytes(SCRIPT), "text/javascript; charset=utf-8",
@@ -534,6 +609,8 @@ def make_handler(session: WebSession, token: str):
                         self._json(415, {"error": str(e)})
                 elif q.get("view", [""])[0] == "1" and attach._ext(f.name) in attach.VIEW_TYPES:   # R413/R414: shown in the page
                     self._send_file(f, attach.VIEW_TYPES[attach._ext(f.name)])
+                elif attach._ext(f.name) in (".html", ".htm"):     # workspace pictures it names travel inside it
+                    self._send(200, attach.html_inline_images(f), "application/octet-stream")
                 else:
                     self._send_file(f, "application/octet-stream")
             elif url.path == "/api/notes":
@@ -546,6 +623,16 @@ def make_handler(session: WebSession, token: str):
                 self._json(200, session.usage())
             elif url.path == "/api/diff":
                 self._json(200, session.diff())
+            elif url.path == "/api/status":      # R623
+                self._json(200, session.status())
+            elif url.path == "/api/ask":         # R628: the answer so far
+                self._json(200, session.ask_progress())
+            elif url.path == "/api/chat-text":   # R628: Copy chat
+                self._json(200, {"text": session.chat_text()})
+            elif url.path == "/api/rewind":      # R623: the checkpoints, or with ?id= what a rewind to one changes
+                cid = parse_qs(url.query).get("id", [""])[0]
+                d = session.rewind_preview(cid) if cid else session.rewind_list()
+                self._json(200 if d is not None else 404, d if d is not None else {"error": "no such checkpoint"})
             elif url.path == "/api/undo":
                 self._json(200, session.undo_preview())
             elif url.path == "/api/stream":
@@ -616,6 +703,9 @@ def make_handler(session: WebSession, token: str):
                                         "text": attach.media_text(kind, safe, n, path)})
             with _big if n > BIG_BODY else _NOLOCK:
                 data = self.rfile.read(n)
+            if len(data) != n:                    # R687: an upload cut short is not saved as if it were whole
+                self.close_connection = True
+                return self._json(400, {"error": f"{name}: the upload ended early"})
             try:
                 res = attach.process(name, data)
             except attach.Unsupported as e:
@@ -630,12 +720,17 @@ def make_handler(session: WebSession, token: str):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if not path.startswith("/api/"):
-                return self._json(404, {"error": "not found"})
-            if not self._authed():
-                return self._unauthorized()
+            # R670: a body left unread closes the connection, or its bytes are answered as the next request
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                return self._json(411, {"error": "send the body with a Content-Length"})
+            if not path.startswith("/api/") or not self._authed():
+                if self._length():
+                    self.close_connection = True
+                return self._json(404, {"error": "not found"}) if not path.startswith("/api/") else self._unauthorized()
+            self._started = False
             try:
-                return self._post(path)
+                return self._guarded(self._post, path)
             except BadJson:
                 return self._json(400, {"error": "the request body is not a JSON object"})
 
@@ -691,7 +786,7 @@ def make_handler(session: WebSession, token: str):
                 paths = body.get("image_paths") or []            # R406: where the attached pictures were saved
                 if not isinstance(paths, list) or len(paths) > MAX_IMAGES or not all(isinstance(p, str) and attach.is_input(p) for p in paths):
                     return self._json(400, {"error": f"image_paths: at most {MAX_IMAGES} pictures this server saved"})
-                text = str(body.get("text", ""))
+                text = _words(body, "text")
                 fpaths = [f["path"] for f in files if f.get("path")]   # R409
                 if paths or fpaths:
                     if not text.strip():
@@ -744,6 +839,34 @@ def make_handler(session: WebSession, token: str):
                 ok, why = session.retry(t if isinstance(t, str) else None, _temperature(body))
                 return self._json(200 if ok else (409 if "running" in why else 400),
                                   {"ok": True} if ok else {"error": why})
+            if path == "/api/rewind":            # R623
+                ok, why = session.rewind(str(body.get("id", "")))
+                return self._json(200 if ok else (404 if why == "no such checkpoint" else 409), {"ok": True, "result": why} if ok else {"error": why})
+            if path == "/api/ask":               # R623
+                ok, why = session.side_ask(body.get("text"))
+                return self._json(200 if ok else 409, {"ok": True, "answer": why} if ok else {"error": why})
+            if path == "/api/ask/stop":          # R628
+                session.stop_ask()
+                return self._json(200, {"ok": True})
+            if path == "/api/option":            # R623: {auto_compact|fallback: bool} or {compact_pct: n}
+                ok, why = session.set_option(body)
+                return self._json(200 if ok else 400, {"ok": True} if ok else {"error": why})
+            if path == "/api/queue/edit":        # R621
+                ok, why = session.edit_queued(body.get("position"), body.get("text"), body.get("new"))
+                return self._json(200 if ok else 409, {"ok": True} if ok else {"error": why})
+            if path == "/api/queue/now":         # R621
+                ok, why = session.send_queued_now(body.get("position"), body.get("text"))
+                return self._json(200 if ok else 409, {"ok": True} if ok else {"error": why})
+            if path == "/api/skills":            # R618: {id, on}, or {id, default}
+                if not isinstance(body.get("id"), str):
+                    return self._json(400, {"error": "id (string) required"})
+                if isinstance(body.get("default"), bool):
+                    ok, why = notes.set_default(body["id"], body["default"])
+                elif isinstance(body.get("on"), bool):
+                    ok, why = session.set_skill(body["id"], body["on"])
+                else:
+                    return self._json(400, {"error": "on or default (true/false) required"})
+                return self._json(200 if ok else (404 if why == "no such note" else 409), {"ok": True} if ok else {"error": why})
             if path == "/api/queue/cancel":      # R418 (I2)
                 ok, why = session.cancel_queued(body.get("position"), body.get("text"))
                 return self._json(200 if ok else 409, {"ok": True} if ok else {"error": why})
@@ -752,7 +875,8 @@ def make_handler(session: WebSession, token: str):
                 if not isinstance(sid, str) or not service.session_exists(sid):
                     return self._json(400, {"error": "no such session"})
                 tok, why = shares.create(sid)
-                return self._json(200, {"token": tok, "path": "/shared/" + tok}) if tok else self._json(400, {"error": why})
+                return self._json(200, {"token": tok, "path": "/shared/" + tok, "expires": (shares.info(tok) or {}).get("expires", 0)}
+                                  ) if tok else self._json(400, {"error": why})
             if path == "/api/share/delete":
                 ok = shares.delete(str(body.get("token", "")))
                 return self._json(200 if ok else 404, {"ok": True} if ok else {"error": "no such share link"})
@@ -788,13 +912,17 @@ def make_handler(session: WebSession, token: str):
             if path == "/api/notes/create":
                 src = body.get("source_session")
                 src = src if isinstance(src, str) and service.session_exists(src) else None
-                new, why = notes.create(str(body.get("title", "")), str(body.get("text", "")), src,
-                                        str(body.get("type") or "personal"))     # R422
+                new, why = notes.create(_words(body, "title"), _words(body, "text"), src,
+                                        str(body.get("type") or "personal"),     # R422
+                                        str(body.get("summary") or ""))          # R630
                 return self._json(200 if new else 400, {"ok": True, "id": new} if new else {"error": why})
             if path == "/api/notes/save":
+                if any(k in body and not isinstance(body[k], str) for k in ("title", "text")):   # R687: null is not the word "None"
+                    return self._json(400, {"error": "title and text must be text"})
                 base = body.get("base")
                 base = base if isinstance(base, (int, float)) and not isinstance(base, bool) else None
-                upd, why = notes.save(str(body.get("id", "")), str(body.get("title", "")), str(body.get("text", "")), base)
+                upd, why = notes.save(str(body.get("id", "")), str(body.get("title", "")), str(body.get("text", "")), base,
+                                      body["summary"] if isinstance(body.get("summary"), str) else None)
                 if upd is not None:
                     return self._json(200, {"ok": True, "updated": upd})
                 return self._json(409 if why == notes.CONFLICT else (404 if why == "no such note" else 400), {"error": why})
@@ -805,7 +933,7 @@ def make_handler(session: WebSession, token: str):
                 ok, why = notes.set_type(str(body.get("id", "")), str(body.get("type", "")))
                 return self._json(200 if ok else (404 if why == "no such note" else 400), {"ok": True} if ok else {"error": why})
             elif path == "/api/notes/delete":
-                ok, why = notes.delete(str(body.get("id", "")))
+                ok, why = notes.delete(str(body.get("id", "")), body.get("if_empty") is True)   # R633
             else:
                 return self._json(404, {"error": "not found"})
             self._json(200 if ok else 400, {"ok": True} if ok else {"error": why})
@@ -934,7 +1062,7 @@ _drift_cache: tuple[float, dict] = (0.0, {})
 def code_drift(now: float | None = None) -> dict:
     """R509: whether this process runs the code on disk. `stale` lists source files changed since the process
     started (a pull or an edit without a restart: modules imported later would mix old and new code), and `core` is
-    the aurora-rs this process would start, with its build kind (a debug build is slow). Cached for 10 s."""
+    the core program this process would start, with its build (a debug build is slow). Cached for 10 s."""
     global _drift_cache
     now = time.monotonic() if now is None else now
     if _drift_cache[1] and now - _drift_cache[0] < HEALTH_MODEL_TTL_S:
@@ -949,11 +1077,10 @@ def code_drift(now: float | None = None) -> dict:
             except OSError:
                 pass
     try:
-        core = service.core_binary()
+        core, kind = service.core_program()
     except Exception:
-        core = None
-    kind = "release" if core and "/release/" in core else "debug" if core and "/debug/" in core else ("installed" if core else "none")
-    out = {"stale": sorted(stale)[:20], "stale_count": len(stale), "core": core or "", "core_build": kind,
+        core, kind = "", "none"
+    out = {"stale": sorted(stale)[:20], "stale_count": len(stale), "core": core, "core_build": kind,
            "started": round(_STARTED)}
     _drift_cache = (now, out)
     return out

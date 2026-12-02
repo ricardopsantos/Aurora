@@ -76,7 +76,7 @@ def test_r432_api_and_page_say_input(app):
     assert call(app, "/api/files/delete_all", {"kind": "input"})[1] == {"ok": True, "deleted": 1}
     assert "saved unchanged in the input folder" in attach.media_text("audio", "a.mp3", 1, "/x/a.mp3")
     html, js = _page()
-    assert 'data-kind="input" aria-selected="true">Input</button>' in html and 'id="files-btn"' in html
+    assert 'data-kind="input" aria-selected="true">Attached</button>' in html and 'id="files-btn"' in html
     assert "upload" not in html.lower()
     assert "m[1] === 'uploads' ? 'input'" in js
 

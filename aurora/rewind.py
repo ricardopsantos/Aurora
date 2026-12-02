@@ -106,11 +106,26 @@ def _gitdir(cwd: Path) -> Path:
 
 
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    # R657: started from a git hook or alias, GIT_INDEX_FILE and friends point
+    # at the user's own repository: the snapshot staged every file there.
+    # Global hooks, signing and line-ending conversion are not for this repo.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_") or k.startswith("GIT_CONFIG")}
     return subprocess.run(
-        ["git", "--git-dir", str(_gitdir(cwd)), "--work-tree", str(cwd),
+        ["git", "--literal-pathspecs",
+         "--git-dir", str(_gitdir(cwd)), "--work-tree", str(cwd),
          "-c", "user.name=aurora", "-c", "user.email=aurora@localhost",
-         "-c", "commit.gpgsign=false", *args],
-        cwd=cwd, capture_output=True, text=True, timeout=60, check=check)
+         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+         "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", *args],
+        env=env, cwd=cwd, capture_output=True, timeout=60, check=check,
+        # R659: git prints file bytes and names as they are. A name goes back to
+        # git unchanged (surrogateescape); text for a person goes through _shown.
+        encoding="utf-8", errors="surrogateescape")
+
+
+def _shown(s: str) -> str:
+    """R659: git output as readable text: a byte that is not UTF-8 shows as U+FFFD."""
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 _CWD_MARK = "aurora-cwd"           # R450 (P3): the folder a shadow repo belongs to, so a repo whose folder is gone can be found
@@ -358,7 +373,7 @@ def _exclude_large_files(wt: Path) -> None:
     info = _gitdir(wt) / "info"
     record = info / "aurora-large"
     try:
-        prev = [p for p in record.read_text(encoding="utf-8").split("\0") if p]
+        prev = [p for p in record.read_text(encoding="utf-8", errors="surrogateescape").split("\0") if p]
     except OSError:
         prev = []
     r = _git(wt, "status", "--porcelain", "-z", "-uall", "--no-renames",
@@ -376,10 +391,10 @@ def _exclude_large_files(wt: Path) -> None:
             continue
     newly = [b for b in big if b not in prev]
     if big != sorted(prev):
-        record.write_text("\0".join(big), encoding="utf-8")
+        record.write_text("\0".join(big), encoding="utf-8", errors="surrogateescape")
         (info / "exclude").write_text(
             "\n".join(EXCLUDES + ["/" + _gitignore_literal(b) for b in big])
-            + "\n", encoding="utf-8")
+            + "\n", encoding="utf-8", errors="surrogateescape")
     if newly:
         _git(wt, "rm", "--cached", "-q", "--ignore-unmatch", "--", *newly,
              check=False)
@@ -619,13 +634,13 @@ def diff_since(ref: str | None, cwd: str = ".") -> str:
         # on one index collide on index.lock and checkpoint() swallows it.
         with _repo_lock(wt):
             _git(wt, "add", "-A", "--ignore-errors", check=False)
-            return _git(wt, "diff", "--cached", base, "--", check=False).stdout
+            return _shown(_git(wt, "diff", "--cached", base, "--", check=False).stdout)
     except Exception as e:
         return f"[diff error: {e.__class__.__name__}: {e}]"
 
 
 def entries(cwd: str = ".", limit: int = 20) -> list[dict]:
-    """Newest-first snapshots: [{'id', 'age', 'label'}]."""
+    """Newest-first snapshots: [{'id', 'age', 'label', 'ts'}]."""
     try:
         wt = Path(cwd).resolve()
         if not (_gitdir(wt) / "HEAD").exists():
@@ -637,7 +652,7 @@ def entries(cwd: str = ".", limit: int = 20) -> list[dict]:
         rows = []
         for line in r.stdout.splitlines():
             h, ct, s = line.split("\x00", 2)
-            rows.append({"id": h, "age": _age(int(ct)), "label": s})
+            rows.append({"id": h, "age": _age(int(ct)), "label": s, "ts": int(ct)})
         return rows
     except Exception:
         return []
@@ -658,14 +673,18 @@ def restore(ref: str, cwd: str = ".") -> str:
         # the undo point: a fresh snapshot, or — when the tree is unchanged
         # since the last one — that last snapshot itself (otherwise the
         # reset below would orphan every commit newer than `ref`)
-        undo = (checkpoint(f"before /rewind to {ref}", cwd=str(wt))
-                or _git(wt, "rev-parse", "--short", "HEAD").stdout.strip())
+        undo = checkpoint(f"before /rewind to {ref}", cwd=str(wt))
+        # R715: None also means the snapshot failed, and the reset would then lose what it did not save
+        if undo is None and _git(wt, "status", "--porcelain", "-uno",
+                                 "--ignore-submodules=dirty").stdout.strip():
+            return "rewind failed: the current state could not be saved first"
+        undo = (undo or _git(wt, "rev-parse", "--short", "HEAD").stdout.strip())
         with _repo_lock(wt):                                   # R280
-            _git(wt, "reset", "--hard", "--quiet", ref)
-            _git(wt, "clean", "-fdq", check=False)
-            # keep the pre-rewind state reachable though HEAD moved back
+            # keep the pre-rewind state reachable though HEAD moves back (R715: before it does)
             if undo:
                 _git(wt, "tag", "-f", f"undo-{undo}", undo, check=False)
+            _git(wt, "reset", "--hard", "--quiet", ref)
+            _git(wt, "clean", "-fdq", check=False)
         return (f"restored {ref}"
                 + (f" (undo with /rewind {undo})" if undo else ""))
     except Exception as e:
@@ -719,7 +738,7 @@ def undo_preview(cwd: str = ".") -> tuple[str, list[str]]:
                          "--no-renames", "HEAD", check=False).stdout.strip()
         if not dirty:
             return ("none", [])
-        paths = [line.split("\t", 1)[1] for line in dirty.splitlines() if line]
+        paths = [_shown(line.split("\t", 1)[1]) for line in dirty.splitlines() if line]
         return ("uncommitted", paths)
     except Exception as e:
         return ("error", [f"{e.__class__.__name__}: {e}"])
@@ -755,7 +774,7 @@ def undo_diff(cwd: str = ".") -> str:
             return ""
         with _repo_lock(wt):                                   # R280
             _git(wt, "add", "-A", "--ignore-errors", check=False)
-            return _git(wt, "diff", "--cached", "HEAD", check=False).stdout
+            return _shown(_git(wt, "diff", "--cached", "HEAD", check=False).stdout)
     except Exception:
         return ""
 
@@ -790,7 +809,6 @@ def undo(cwd: str = ".") -> str:
                     "you're after something further back")
         if kind == "file":
             m = _read_last_mutation(wt)
-            _last_mutation_path(wt).unlink(missing_ok=True)   # consume it
             if m is None:
                 return "nothing to undo"   # race: consumed between preview and here
             target = Path(m["path"])
@@ -802,6 +820,7 @@ def undo(cwd: str = ".") -> str:
                     target.unlink(missing_ok=True)
             except Exception as e:
                 return f"undo failed: {e.__class__.__name__}: {e}"
+            _last_mutation_path(wt).unlink(missing_ok=True)   # R715: consumed only once it is undone
             return f"undone: reverted {m['path']}"
         with _repo_lock(wt):                                   # R280
             _git(wt, "reset", "--hard", "--quiet", "HEAD")

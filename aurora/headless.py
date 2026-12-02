@@ -18,6 +18,7 @@ import sys
 from . import keystore
 from .colors import visible
 from .providers.base import ProviderError
+from .turncore import CoreUnavailable
 
 DEFAULT_MAX_STEPS = None     # None = use runtime.max_iterations from config
 
@@ -65,8 +66,13 @@ class HeadlessFrontend:
 
     def on_tool_result(self, name: str, output: str) -> None:
         # a denylist hit never reaches approve(), so catch it by its result
-        if self.calls and "result" not in self.calls[-1]:
-            self.calls[-1]["result"] = output[:2000]
+        # R657: parallel reads all start before the first result, so match the
+        # oldest open call; one that never started is still a call the model made
+        call = next((c for c in self.calls if c["name"] == name and "result" not in c), None)
+        if call is None:
+            call = {"name": name}
+            self.calls.append(call)
+        call["result"] = output[:2000]
         if output.startswith("[denied by policy"):
             self._fail(f"{name} denied by policy")
         self.err.write(f"  → {visible(output.strip().splitlines()[0][:100]) if output.strip() else '[no output]'}\n")
@@ -139,6 +145,8 @@ def run(engine, task: str, *, yes: bool = False,
     except ProviderError as e:
         fe._fail(f"provider error: {e}")
         fe.err.write(f"error: {e}\n")
+    except CoreUnavailable as e:          # R700: one line and exit 1, not a traceback
+        fe._fail(str(e))
     finally:
         if old is not None:
             signal.signal(signal.SIGINT, old)

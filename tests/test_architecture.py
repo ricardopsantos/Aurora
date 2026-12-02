@@ -96,3 +96,39 @@ def test_web_imports_core_only_via_service():
                     if a.name.startswith("aurora.") and a.name.split(".")[1] not in ("service", "web"):
                         offenders.append(f"{path.name}:{node.lineno} imports {a.name}")
     assert not offenders, "aurora/web must import the core only via aurora.service:\n" + "\n".join(offenders)
+
+
+def test_only_turncore_names_the_core_implementation():
+    """R701: the core can be replaced: everything else reaches it through turncore.TurnCore."""
+    offenders = []
+    for path in PKG.rglob("*.py"):
+        if path.name in ("turncore.py", "rustcore.py"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = [a.name for a in node.names] if isinstance(node, (ast.Import, ast.ImportFrom)) else []
+            if isinstance(node, ast.ImportFrom):
+                names.append(node.module or "")
+            offenders += [f"{path.name}:{node.lineno}" for n in names if n.split(".")[-1] == "rustcore"]
+    assert not offenders, offenders
+
+
+def test_the_core_never_imports_a_front_end():
+    """R701: nor does the core adapter know any screen: it speaks through agent.AgentCallbacks."""
+    for name in ("turncore.py", "rustcore.py", "agent.py"):
+        for node in ast.walk(ast.parse((PKG / name).read_text())):
+            names = [a.name for a in node.names] if isinstance(node, (ast.Import, ast.ImportFrom)) else []
+            if isinstance(node, ast.ImportFrom):
+                names.append(node.module or "")
+            for n in names:
+                assert not {"ui", "tui", "web", "headless", "prompt_toolkit"} & set(n.split(".")), f"{name}:{node.lineno}"
+
+
+def test_no_screen_or_engine_code_knows_what_the_core_is_made_of():
+    """R701: "Rust", its binary and its build folders appear only in rustcore.py and turncore.py (and the extension
+    host, which is the core's own helper)."""
+    import re
+    front = [PKG / n for n in ("ui.py", "tui.py", "headless.py", "__main__.py", "frontend.py", "service.py", "engine.py",
+                               "agent.py")] + sorted((PKG / "web").glob("*.py"))
+    bad = [f"{p.name}:{n}" for p in front for n, line in enumerate(p.read_text().splitlines(), 1)
+           if re.search(r"\bRust\b|aurora[-_]rs|AURORA_RS|rustcore|/(release|debug)/", line)]
+    assert not bad, bad

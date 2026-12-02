@@ -10,7 +10,7 @@ EnvironmentFile=/etc/aurora-web.env
 WorkingDirectory=/home/YOUR_USER/YOUR_WORKSPACE
 ExecStart=/home/YOUR_USER/Aurora/.venv/bin/python -m aurora --web --bind 127.0.0.1 --port 9592 --workspace /home/YOUR_USER/YOUR_WORKSPACE
 # Aurora 2.0 (R508): each chat runs its turns in the Rust core, this checkout's target/release/aurora-rs
-# (inside the read-only bind below; build it with ./install.sh). Add Environment=AURORA_CORE=python to keep the Python loop.
+# (inside the read-only bind below; build it with ./install.sh).
 Restart=on-failure
 # a missing AURORA_WEB_TOKEN exits 1 on purpose: do not spin
 RestartPreventExitStatus=1

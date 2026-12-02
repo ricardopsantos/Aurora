@@ -33,7 +33,7 @@ def _setup(tmp_path):
     return home, work, env
 
 
-@pytest.mark.parametrize("core", ["python", "rust"])
+@pytest.mark.parametrize("core", ["rust"])
 def test_a_real_model_reads_a_file_and_answers(aurora_rs, tmp_path, core):
     home, work, env = _setup(tmp_path)
     argv = [sys.executable, "-m", "aurora"] if core == "python" else [aurora_rs]

@@ -7,6 +7,7 @@ refuses the save when one has no original — so a key is never written as the t
 and never silently lost. `validate` checks YAML syntax (line and column) and the shape Aurora
 needs. `save` keeps a backup (the last BACKUPS) and writes atomically."""
 import hashlib
+import os
 import re
 import time
 from pathlib import Path
@@ -16,9 +17,13 @@ import yaml
 HIDDEN = "«hidden»"
 BACKUPS = 5
 BAK_TAG = ".aurora-bak-"          # not ".bak-": hand-made backups like config.yaml.bak-20261102 are never pruned
-_SECRET = re.compile(r"(^|_)(api_?key|key|token|secret|password|passwd|pass)$", re.I)
-_NOT_SECRET = re.compile(r"(_env|_fetch|_file|_path|_url)$", re.I)
-_LINE = re.compile(r"^(?P<lead>\s*(?:-\s+)*)(?P<key>[A-Za-z_][\w-]*)\s*:(?P<sp>\s+)(?P<val>[^#\n]*?)(?P<tail>\s+#.*)?\n?$")
+_SECRET = re.compile(r"(^|[_-])(api[_-]?key|key|token|secret|password|passwd|pass|pwd|authorization|cookie)$", re.I)
+_NOT_SECRET = re.compile(r"([_-])(env|fetch|file|path|url)$", re.I)
+_KEY = r"[\"']?(?P<key>[A-Za-z_][\w-]*)[\"']?\s*:"
+# the value: a whole quoted string (it may hold ` #`), else everything up to a comment (`#` after a space)
+_LINE = re.compile(r"^(?P<lead>\s*(?:-\s+)*)" + _KEY + r"(?P<sp>\s+)(?P<val>\"(?:[^\"\\\n]|\\.)*\"(?=\s*(?:#|$))"
+                   r"|'(?:[^'\n]|'')*'(?=\s*(?:#|$))|(?:[^#\n]|(?<=\S)#)*?)(?P<tail>\s+#.*)?\s*?\n?$")
+_BLOCK = re.compile(r"^[|>][-+0-9]*$")
 
 
 class ConfigError(Exception):
@@ -36,67 +41,111 @@ def _secret_key(k: str) -> bool:
 
 
 # R511: secrets inside an ordinary value: a URL's password (`https://user:PASS@host`), a secret-named query value
-# (`?token=X`) and a secret-named `--flag=X` in a command or its arguments.
-_SECRET_WORD = r"(?:api_?key|key|token|secret|password|passwd|pass|pat|sig|signature|auth)"
-_INLINE = (re.compile(r"://[^/\s:@'\"]+:([^@/\s'\"]+)@"),
+# (`?token=X`) and a secret-named `--flag=X` in a command or its arguments. R661: `NAME_TOKEN=X`, `--token X`,
+# `Bearer X`.
+_SECRET_WORD = r"(?:api[_-]?key|key|token|secret|password|passwd|pass|pwd|pat|sig|signature|auth)"
+_FLAG = r"--?(?:[\w-]*-)?(?:api[_-]?key|key|token|secret|password|passwd)"
+_VALUE = r"([^\s'\",\]}]+)"
+_INLINE = (re.compile(r"://[^/\s:@'\"]*:([^@/\s'\"]+)@"),
            re.compile(r"[?&][\w.-]*" + _SECRET_WORD + r"=([^&#\s'\",\]]+)", re.I),
-           re.compile(r"(?:^|[\s\[,'\"])--?[\w-]*" + _SECRET_WORD + r"=([^\s'\",\]]+)", re.I))
+           re.compile(r"(?:^|[\s\[,'\"])--?[\w-]*" + _SECRET_WORD + r"=([^\s'\",\]]+)", re.I),
+           re.compile(r"(?:^|[\s\[,'\"])(?:[A-Za-z0-9]+_)*(?:api_?key|key|token|secret|password|passwd|pwd)="
+                      + _VALUE, re.I),
+           re.compile(r"(?:^|[\s\[,'\"])" + _FLAG + r"(?:\s+|['\"]\s*,\s*['\"]?)(?!-)" + _VALUE, re.I),
+           re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{6,}|" + HIDDEN + ")"))
+_BARE_FLAG = re.compile(r"^[\"']?" + _FLAG + r"[\"']?$", re.I)
 
 
 def _inline(val: str):
-    """(start, end) of each secret inside `val` (R511), left to right. A «hidden» already there is found too, so
-    `restore` puts the value back at the same place."""
-    return sorted({(m.start(1), m.end(1)) for rx in _INLINE for m in rx.finditer(val)})
+    """(start, end) of each secret inside `val` (R511), left to right, never overlapping. A «hidden» already there
+    is found too, so `restore` puts the value back at the same place."""
+    out: list = []
+    for st, en in sorted({(m.start(1), m.end(1)) for rx in _INLINE for m in rx.finditer(val)}):
+        if out and st < out[-1][1]:
+            out[-1] = (out[-1][0], max(en, out[-1][1]))
+        else:
+            out.append((st, en))
+    return out
 
 
-_FLOW = re.compile(r"""(?P<k>[A-Za-z_][\w-]*)\s*:\s*(?P<v>"[^"]*"|'[^']*'|[^,}\s][^,}]*?)\s*(?=[,}])""")
+_FLOW = re.compile(r"""["']?(?P<k>[A-Za-z_][\w-]*)["']?\s*:\s*"""
+                   r"""(?P<v>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,}\]\s{\[][^,}]*?)\s*(?=[,}])""")
 
 
 def _walk(text: str):
-    """(line index, (path, occurrence), start, end) for each secret value: `key: value` lines and keys inside
-    a one-line `{a: 1, api_key: x}` mapping. path = the ancestor keys by indentation plus the key; occurrence =
-    how many times that path was seen before (list entries repeat paths)."""
+    """(line index, (path, occurrence), start, end) for each secret value: `key: value` lines, keys inside a
+    one-line `{a: 1, api_key: x}` mapping, and (R661) the further lines of a secret value written over several.
+    path = the ancestor keys by indentation plus the key; occurrence = how many times that path was seen before
+    (list entries repeat paths)."""
     stack, seen = [], {}
+    more = None            # (indent, path) of a secret key whose value goes on in deeper lines
+    flagged = False        # the last list item was `--token`: this one is its value
 
     def hit(path):
         n = seen.get(path, 0)
         seen[path] = n + 1
         return (path, n)
 
-    for i, ln in enumerate(text.splitlines(keepends=True)):
-        s = ln.strip()
-        if not s or s.startswith("#"):
-            continue
-        m = re.match(r"^(\s*(?:-\s+)*)([A-Za-z_][\w-]*)\s*:", ln)
-        if not m:
-            lm = re.match(r"^\s*-\s+(?P<val>[^#\n]*)", ln)        # R511: a list item that is a plain value
-            if lm:
-                base = lm.start("val")
-                for st, en in _inline(lm.group("val")):
-                    yield i, hit(tuple(k for _, k in stack) + ("-", "inline")), base + st, base + en
-            continue
-        ind = len(m.group(1))
-        while stack and stack[-1][0] >= ind:
-            stack.pop()
-        stack.append((ind, m.group(2)))
-        path = tuple(k for _, k in stack)
-        lm = _LINE.match(ln)
-        if not lm:
-            continue
-        val = lm.group("val")
-        base = lm.start("val")
-        if _secret_key(lm.group("key")) and val.strip() and not val.lstrip().startswith("{"):
-            yield i, hit(path), base, lm.end("val")
-            continue
+    def inside(val, base, path):
         taken = []
-        if val.lstrip().startswith("{"):
+        if val.lstrip().startswith(("{", "[")):
             for fm in _FLOW.finditer(val):
                 if _secret_key(fm.group("k")):
                     taken.append((fm.start("v"), fm.end("v")))
-                    yield i, hit(path + (fm.group("k"),)), base + fm.start("v"), base + fm.end("v")
+                    yield hit(path + (fm.group("k"),)), base + fm.start("v"), base + fm.end("v")
         for st, en in _inline(val):                               # R511: secrets inside any other value
             if not any(st < e and s < en for s, e in taken):
-                yield i, hit(path + ("inline",)), base + st, base + en
+                yield hit(path + ("inline",)), base + st, base + en
+
+    for i, ln in enumerate(text.splitlines(keepends=True)):
+        s = ln.strip()
+        if more:
+            indent, mpath, block = more
+            deeper = len(ln) - len(ln.lstrip()) > indent
+            if not s:
+                continue
+            if deeper and (block or not (s.startswith(("#", "- ")) or re.match(_KEY + r"(\s|$)", s))):
+                st = len(ln) - len(ln.lstrip())
+                yield i, hit(mpath + ("more",)), st, st + len(s)
+                continue
+            more = None
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^(\s*(?:-\s+)*)" + _KEY, ln)
+        if not m:
+            lm = re.match(r"^\s*-\s+(?P<val>(?:[^#\n]|(?<=\S)#)*)", ln)        # R511: a list item that is a plain value
+            if lm:
+                base, val = lm.start("val"), lm.group("val").rstrip()
+                path = tuple(k for _, k in stack) + ("-",)
+                if flagged and val:
+                    yield i, hit(path + ("flag",)), base, base + len(val)
+                else:
+                    for h in inside(val, base, path):
+                        yield (i, *h)
+                flagged = bool(_BARE_FLAG.match(val))
+            continue
+        flagged = False
+        ind = len(m.group(1))
+        while stack and stack[-1][0] >= ind:
+            stack.pop()
+        stack.append((ind, m.group("key")))
+        path = tuple(k for _, k in stack)
+        secret = _secret_key(m.group("key"))
+        lm = _LINE.match(ln)
+        if not lm:
+            if secret:
+                more = (ind, path, False)
+            continue
+        val = lm.group("val")
+        base = lm.start("val")
+        if secret and not val.lstrip().startswith("{"):
+            block = bool(_BLOCK.match(val.strip()))
+            more = (ind, path, block or bool(val.strip()))
+            if val.strip() and not block:
+                yield i, hit(path), base, base + len(val.rstrip())
+            continue
+        for h in inside(val, base, path):
+            yield (i, *h)
 
 
 def _replace(text: str, subs) -> str:
@@ -190,7 +239,11 @@ def backup_and_write(path: Path, text: str, write_atomic) -> str | None:
         while bak.exists():
             n += 1
             bak = path.with_name(path.name + BAK_TAG + time.strftime("%Y%m%d-%H%M%S") + f"-{n}")
-        bak.write_bytes(path.read_bytes())
+        # R594: owner-only, like the live file (write_atomic's mkstemp makes it 0600). `write_bytes` left the
+        # copy at the umask's 0644/0664, so a config holding a key had world-readable backups beside it.
+        fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(path.read_bytes())
         olds = sorted(path.parent.glob(path.name + BAK_TAG + "*"))
         for old in olds[:-BACKUPS]:
             try:

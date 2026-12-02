@@ -2,7 +2,7 @@
 
 import pytest
 
-from aurora import patch
+from tests import pypatch as patch
 
 
 def test_apply_single_hunk_changes_one_line():
@@ -98,7 +98,7 @@ def test_ambiguous_context_raises():
 def test_all_or_nothing_first_bad_hunk_stops_before_later_ones_matter():
     """apply() itself doesn't write anything — this just confirms it raises
     on the FIRST bad hunk rather than silently skipping to the next one,
-    which is what makes atomicity at the caller (tools.apply_patch) safe:
+    which is what makes atomicity at the caller (pytools.apply_patch) safe:
     the caller never sees a partially-applied result to accidentally write."""
     text = "a\nb\n"
     diff = ("@@ -1,1 +1,1 @@\n-a\n+A\n"

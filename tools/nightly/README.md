@@ -1,10 +1,11 @@
 # Aurora nightly (N5)
 
 A systemd user timer on the test machine runs `aurora-nightly.sh` every night at 03:30. The script:
-1. pulls `aurora-2`;
-2. builds `aurora-rs`;
+1. pulls the branch the checkout is on (`main`), unless the working tree has
+   changes: then it tests the tree as it is and says so in the log;
+2. builds `aurora-rs` (`--release`, the binary the tests pick first);
 3. runs clippy and the Rust tests;
-4. runs the full Python suite on the Rust loop (the default), whose `tests/test_rust_*.py` compare both cores on the same fixtures, then again with `AURORA_CORE=python` so the Python loop stays tested;
+4. runs the full Python suite;
 5. runs the live local-model tests (R502) when they are enabled.
 
 Each night writes one log to `~/.cache/aurora-nightly/YYYY-MM-DD.log`, which ends `result: PASS` or `result: FAIL`. A failed night also shows up in `systemctl --user --failed`.

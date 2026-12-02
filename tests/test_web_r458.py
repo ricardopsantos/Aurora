@@ -35,5 +35,5 @@ def test_typed_commands_say_where_to_go_instead():
     assert "Undo item" in typed_command_refusal("/undo")
     assert "Plan mode in Settings" in typed_command_refusal("/plan on")
     msg = typed_command_refusal("/fallback on")
-    assert "only in the terminal" in msg and "⋯ menu" in msg
+    assert "only in the terminal" in msg and "under Commands" in msg
     assert "only in the terminal" in typed_command_refusal("/")

@@ -140,8 +140,8 @@
   with startup passphrase ④ prompt once and offer to store. Never plaintext
   on disk.
 - **R23.** Requests to a local model should be encrypted **in transit** if
-  the server is reachable over a network at all — a VPN/VPN
-  (e.g. VPN) end-to-end, TLS via a reverse proxy in front of
+  the server is reachable over a network at all — a VPN
+  end-to-end, TLS via a reverse proxy in front of
   it, and llama-server's own native `--api-key` bearer auth are the
   recommended layers. No hand-rolled crypto, ever. (How you wire this up is
   specific to your own server setup — Aurora only needs a `base_url` and,
@@ -855,7 +855,7 @@ check these first after upgrading llama.cpp / the model manager / prompt_toolkit
 
 ### Standalone operation (agreed 2026-07-10)
 - **Aurora MUST work with no local server/the model manager reachable** (installed
-  anywhere, off LAN and off any VPN/VPN, e.g. running only OpenRouter
+  anywhere, off LAN and off any VPN, e.g. running only OpenRouter
   models). Verified: every backend probe is bounded (health probes capped at
   ~5s, the model manager client 5s) and degrades to a message, never a crash or a
   minutes-long hang; the `/model` picker lists config models without
@@ -865,7 +865,7 @@ check these first after upgrading llama.cpp / the model manager / prompt_toolkit
   "`<public hostname>` unreachable — check your connection, or /model to
   switch," plus a `curl`-based connectivity hint the user can run themselves
   (concrete for a public remote host, since its domain isn't personal;
-  generic — no hostname — for local/LAN, since a VPN/VPN MagicDNS name
+  generic — no hostname — for local/LAN, since a VPN MagicDNS name
   or a user's own provider-key label can itself be something personal, e.g.
   their machine's name). This matters for an open-source project: config is
   user data, never echoed back verbatim. A connectivity error is also never
@@ -906,7 +906,7 @@ check these first after upgrading llama.cpp / the model manager / prompt_toolkit
 - No Aurora code changed for this — `openai_compat.py` already supported a
   `base_url` list with try-each-in-order failover for any `type: openai`
   provider (not special-cased to a "local" config key). What changed is
-  **how `config.yaml` is deployed**: on the server, `~/scripts/llama/a gateway script`
+  **how `config.yaml` is deployed**: on the server, a gateway script
   (a small Flask service, systemd unit, run behind Caddy on
   the existing `:18182` LAN/a VPN endpoints) now sits in front of
   llama-server. It inspects the `model` field of each `/v1/chat/completions`
@@ -1124,8 +1124,8 @@ check these first after upgrading llama.cpp / the model manager / prompt_toolkit
   stays — it was never Anthropic-specific, just the only thing that used
   it, and it's exercised by a provider-agnostic test.
 - **R74b. `config.yaml`'s single `openrouter` provider (routing BOTH local
-  and remote models through the the server gateway) is split into two providers**:
-  `local` (the the server gateway, LAN/a VPN — this user's own infrastructure,
+  and remote models through the server gateway) is split into two providers**:
+  `local` (the server gateway, LAN/a VPN — this user's own infrastructure,
   not something a fresh clone has access to) and `openrouter` (the real
   `https://openrouter.ai/api/v1`, direct, with its own `OPENROUTER_API_KEY`
   — works for anyone with their own OpenRouter key, no dependency on this

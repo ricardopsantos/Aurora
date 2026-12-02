@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from aurora import agent, rewind
+from tests import loop
 
 
 @pytest.fixture
@@ -238,49 +239,6 @@ def test_undo_after_an_out_of_tree_mutation_reports_nothing_to_undo(proj, tmp_pa
     assert "nothing to undo" in msg
     assert (proj / "a.txt").read_text() == "v2"   # the EARLIER in-tree change survives
     assert outside.read_text() == "out of tree"   # the out-of-tree file never touched either way
-
-
-@pytest.mark.python_loop  # Python's checkpoint hook; Rust checkpoints itself (test_rust_rewind_r494)
-def test_agent_checkpoints_before_mutations_only(proj):
-    """run_turn snapshots before an approved write_file, never before reads."""
-    from aurora.providers.base import ToolCall, TurnResult
-    from tests.test_core import FakeProvider, _cb
-
-    snaps = []
-    cb = _cb()
-    cb.checkpoint = lambda tool, args: snaps.append(tool)
-    prov = FakeProvider([
-        TurnResult(text="", stop_reason="tool_use", tool_calls=[
-            ToolCall("1", "read_file", {"path": str(proj / "a.txt")}),
-            ToolCall("2", "write_file", {"path": str(proj / "b.txt"),
-                                         "content": "hi"})]),
-        TurnResult(text="done", stop_reason="end"),
-    ])
-    agent.run_turn(prov, "m", [{"role": "user", "content": "go"}],
-                   "sys", cb, 5, True)
-    assert snaps == ["write_file"]
-
-
-@pytest.mark.python_loop  # Python's checkpoint hook; Rust checkpoints itself (test_rust_rewind_r494)
-def test_agent_passes_call_arguments_to_the_checkpoint_callback(proj):
-    """R181: the checkpoint callback needs the call's arguments (not just
-    its name) to snapshot the target file — `engine.py`'s real callback
-    reads `args["path"]`."""
-    from aurora.providers.base import ToolCall, TurnResult
-    from tests.test_core import FakeProvider, _cb
-
-    seen = []
-    cb = _cb()
-    cb.checkpoint = lambda tool, args: seen.append((tool, args))
-    prov = FakeProvider([
-        TurnResult(text="", stop_reason="tool_use", tool_calls=[
-            ToolCall("1", "write_file", {"path": str(proj / "b.txt"),
-                                         "content": "hi"})]),
-        TurnResult(text="done", stop_reason="end"),
-    ])
-    agent.run_turn(prov, "m", [{"role": "user", "content": "go"}],
-                   "sys", cb, 5, True)
-    assert seen == [("write_file", {"path": str(proj / "b.txt"), "content": "hi"})]
 
 
 # ── R181: /undo works on a file OUTSIDE the checkpointed tree ──────────────
@@ -546,12 +504,12 @@ def test_a_background_prune_never_loses_a_concurrent_checkpoint(proj):
 
     Arming the counter so a prune fires MID-LOOP is what reproduces it."""
     rewind._since_prune[str(rewind._gitdir(proj.resolve()))] = rewind._PRUNE_EVERY - 5
+    before = set(threading.enumerate())      # idle core readers of earlier tests never end: not waited for
     for i in range(30):
         (proj / "a.txt").write_text("x" * ((i + 1) * 200))
         rewind.checkpoint(f"step {i}", cwd=str(proj))
-    for t in threading.enumerate():          # let any dispatched prune finish
-        if t is not threading.current_thread():
-            t.join(timeout=10)
+    for t in set(threading.enumerate()) - before:          # let any dispatched prune finish
+        t.join(timeout=10)
     assert _commit_count(proj) == 30
 
 

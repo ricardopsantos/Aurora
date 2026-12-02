@@ -53,8 +53,8 @@ def test_r430_r431_r432_menu_settings_and_input(browser, app, w, h, mobile):
     assert page.evaluate("document.querySelector('#settings .set-col').getBoundingClientRect().width") <= 560.5
     page.keyboard.press("Escape"); page.wait_for_selector("#settings", state="hidden")
     _side(page, "#files-btn"); page.wait_for_selector("#files.panel[open]")
-    assert page.locator("#fl-tabs .tab[aria-selected=true]").inner_text() == "Input"
-    page.wait_for_selector("#fl-list .empty"); assert page.inner_text("#fl-list") == "No input files."
+    assert page.locator("#fl-tabs .tab[aria-selected=true]").inner_text() == "Attached"
+    page.wait_for_selector("#fl-list .empty"); assert page.inner_text("#fl-list") == "Nothing attached."
     assert not errors
     ctx.close()
 

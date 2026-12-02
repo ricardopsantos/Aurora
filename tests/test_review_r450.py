@@ -1,4 +1,6 @@
 """R450 — fixes from the Aurora issues card 20261114-203412 (S1-S11, B1-B3, B5, P1, P3)."""
+from tests import pyguard
+from tests import pytools
 import io
 import os
 import time
@@ -8,6 +10,7 @@ import zipfile
 import pytest
 
 from aurora import approve, guard, rewind, secrets, tools
+from tests import rules as rules_rs
 from aurora.extensions_bundled import web_extension as we
 from aurora.web import attach
 from aurora.web import core as web_core
@@ -53,23 +56,23 @@ def test_b2_html_attachment_text():
 def test_s1_s8_web_cannot_write_policy_files(home, rel):
     guard.WEB = True
     for tool in ("write_file", "edit_file", "apply_patch"):
-        out = tools.run_tool(tool, {"path": str(home / rel), "content": "", "old": "a", "new": "b", "diff": ""})
+        out = pytools.run_tool(tool, {"path": str(home / rel), "content": "", "old": "a", "new": "b", "diff": ""})
         assert out.startswith("[blocked on the web page"), (tool, rel, out)
     assert not (home / rel).exists()
 
 
 def test_s8_workspace_stays_writable_and_terminal_unchanged(home):
     guard.WEB = True
-    assert "wrote" in tools.run_tool("write_file", {"path": str(home / "workspace/outputs-x.txt"), "content": "hi"})
+    assert "wrote" in pytools.run_tool("write_file", {"path": str(home / "workspace/outputs-x.txt"), "content": "hi"})
     guard.WEB = False
-    assert "wrote" in tools.run_tool("write_file", {"path": str(home / "state.yaml"), "content": "a: 1\n"})
+    assert "wrote" in pytools.run_tool("write_file", {"path": str(home / "state.yaml"), "content": "a: 1\n"})
 
 
 def test_s8_symlink_into_home_is_followed(home, tmp_path):
     link = tmp_path / "ws-link"
     link.symlink_to(home / "allowlist.yaml")
     guard.WEB = True
-    assert tools.run_tool("write_file", {"path": str(link), "content": "x"}).startswith("[blocked")
+    assert pytools.run_tool("write_file", {"path": str(link), "content": "x"}).startswith("[blocked")
 
 
 def test_s1_empty_denylist_file_means_defaults(home):
@@ -84,7 +87,7 @@ def test_s1_empty_denylist_file_means_defaults(home):
 @pytest.mark.parametrize("tool", ["read_file", "list_dir", "grep", "find_files"])
 def test_s2_web_cannot_read_secret_paths(path, tool):
     guard.WEB = True
-    out = tools.run_tool(tool, {"path": path, "pattern": "a"})
+    out = pytools.run_tool(tool, {"path": path, "pattern": "a"})
     assert out.startswith("[blocked on the web page"), out
 
 
@@ -92,17 +95,17 @@ def test_s2_web_cannot_read_secret_paths(path, tool):
 def test_s2_macos_etc_paths_are_secret_too(path):
     """N1: on macOS /etc resolves to /private/etc; the guard must still see a credential file."""
     from pathlib import Path
-    assert guard.secret_reason(Path(path)) == "credential file"
-    assert guard.secret_reason(Path("/private/etc/hosts")) == ""
+    assert pyguard.secret_reason(Path(path)) == "credential file"
+    assert pyguard.secret_reason(Path("/private/etc/hosts")) == ""
 
 
 def test_s2_ordinary_files_and_terminal_still_read(tmp_path):
     f = tmp_path / "a.txt"
     f.write_text("hello")
     guard.WEB = True
-    assert "hello" in tools.run_tool("read_file", {"path": str(f)})
+    assert "hello" in pytools.run_tool("read_file", {"path": str(f)})
     guard.WEB = False
-    assert guard.check("read_file", {"path": "/proc/self/environ"}) == ""
+    assert pyguard.check("read_file", {"path": "/proc/self/environ"}) == ""
 
 
 def test_s2_grep_over_a_parent_skips_secret_folders(tmp_path):
@@ -110,7 +113,7 @@ def test_s2_grep_over_a_parent_skips_secret_folders(tmp_path):
     (tmp_path / ".ssh" / "id").write_text("NEEDLE-secret")
     (tmp_path / "ok.txt").write_text("NEEDLE-fine")
     guard.WEB = True
-    out = tools.run_tool("grep", {"pattern": "NEEDLE", "path": str(tmp_path)})
+    out = pytools.run_tool("grep", {"pattern": "NEEDLE", "path": str(tmp_path)})
     assert "NEEDLE-fine" in out and "NEEDLE-secret" not in out
 
 
@@ -185,8 +188,8 @@ def test_s4_nested_mcp_arguments_are_scanned():
 # ── S7: an "always allow" never covers a program or a file write ─────────────
 def _rule_then(first, later):
     tool = "run_command"
-    rule = approve.add_rule(tool, {"command": first}) if False else approve._rule_for(tool, {"command": first})
-    return approve._matches(tool, {"command": later}, {tool: [rule]}, strict=True)
+    rule = approve._rule_for(tool, {"command": first})
+    return rules_rs.is_allowed(tool, {"command": later}, {tool: [rule]})
 
 
 @pytest.mark.parametrize("first,later", [

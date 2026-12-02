@@ -16,7 +16,9 @@ which would turn `web_search: false` into a no-op.
 
 import re
 
-import httpx
+from aurora.lazyimport import Lazy
+
+httpx = Lazy("httpx")      # R724
 
 _SPEC = [
     {"name": "web_search", "description": "Search the web; returns top result titles, URLs, snippets.",
@@ -99,7 +101,8 @@ def _peer_is_private(r) -> bool:
         ip = ipaddress.ip_address(addr[0].split("%")[0]) if addr else None
     except Exception:
         return False
-    return ip is not None and not ip.is_global
+    from aurora.tools import public_address
+    return ip is not None and not public_address(ip)
 
 
 def _proxied(url: str) -> bool:
@@ -124,6 +127,8 @@ def _resolves_private(url: str) -> bool:
     import ipaddress
     import socket
     from urllib.parse import urlsplit
+
+    from aurora.tools import public_address
     host = (urlsplit(url).hostname or "").strip("[]")
     if not host:
         return True
@@ -133,7 +138,7 @@ def _resolves_private(url: str) -> bool:
         return False                   # unresolvable: the fetch itself fails
     for ai in infos:
         try:
-            if not ipaddress.ip_address(ai[4][0].split("%")[0]).is_global:
+            if not public_address(ipaddress.ip_address(ai[4][0].split("%")[0])):
                 return True
         except ValueError:
             return True

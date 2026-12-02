@@ -120,9 +120,9 @@ def _entries(B, C, D, G, Y, R):
     this machine — not just this one. Reads straight from the session
     JSONL logs, so it works on old sessions too, including ones from a
     previous Aurora process. Prices come from
-    {Y}providers/remote_context_limits.json{R}; the total is a deliberate
-    UPPER bound (cached tokens bill cheaper, but the discount isn't
-    reported uniformly across providers, so nothing is subtracted). Also
+    {Y}providers/remote_context_limits.json{R}; input served from the
+    provider's cache is priced at the cheaper cache rate where the catalog
+    lists one. Also
     prints this session's own accrued cost alongside the grand total, so
     the two reconcile instead of just disagreeing. For ONE session's own
     breakdown — turn by turn, not just a per-model summary — use
@@ -142,20 +142,25 @@ def _entries(B, C, D, G, Y, R):
     to extrapolate from. Also reachable by tapping the status bar's
     {B}ctx{R} gauge.""",
 
-"cache": f"""{G}on|off{R}, persisted. Marks the system prompt as cacheable so
-    the bootstrap preamble isn't re-billed on every tool iteration of every
-    turn — it's the one part of a request that's byte-identical for the
-    whole session. On by default for remote (OpenRouter) models; off for
-    the local one, since llama.cpp keeps its own prefix cache already.
+"cache": f"""{G}on|off{R}, persisted. Marks the system prompt as cacheable (the
+    {B}cache_control{R} marker Anthropic models need) once it is 4 KiB or
+    more, so it isn't re-billed on every tool iteration of every turn.
+    Aurora's own system prompt is shorter, so the marker is rarely sent;
+    backends that cache long prefixes on their own don't need it. On by
+    default for remote (OpenRouter) models; off for the local one, since
+    llama.cpp keeps its own prefix cache already.
     {C}/cost{R} shows the cache-hit savings when this is paying off.""",
 
-"autocompact": f"""{G}on|off{R}, persisted, ON by default. Silently folds
-    OLDER history (never the recent part) once context usage crosses 80% —
-    checked between rounds of a running turn as well as at the end of one,
+"autocompact": f"""{C}/autocompact{R} [{G}on|off{R}{Y}|{R}{G}<pct>{R}{Y}|{R}{G}keep=<tokens>{R}]  Persisted, ON by
+    default. Silently folds OLDER history (never the recent part) once context
+    usage crosses {G}<pct>{R} (80% unless changed), keeping the last
+    {G}keep{R} tokens as they are. If the model gives no summary nothing is
+    removed below 95% full; from there older messages are cut short so the next
+    request fits. It is checked between rounds of a running turn as well as at the end of one,
     so a long tool-heavy task folds and keeps going instead of dying on a
-    full context mid-turn. Unlike {C}/compact{R} (which always folds
-    EVERYTHING on demand, keeps nothing raw, and only runs when you ask),
-    this is the quiet background version that only trims what it needs to.""",
+    full context mid-turn. Unlike {C}/compact{R} (which folds EVERYTHING,
+    keeps nothing raw, and only runs when you ask), this is the quiet
+    background version that only trims what it needs to.""",
 
 "fallback": f"""{G}on|off{R}, persisted, OFF by default. When ON, a HARD
     provider failure — a network/API error, NOT a tool failure or a denied
@@ -286,13 +291,15 @@ def _entries(B, C, D, G, Y, R):
     draft step entirely.""",
 
 "resume": f"""Pick a past session from a list and continue it exactly where
-    it left off — full history restored, not just a summary. On quit,
+    it left off — its prompts and replies come back as text (tool calls
+    are not replayed, and what {C}/clear{R} dropped stays dropped). On quit,
     Aurora always prints the exact command to re-enter whatever session
     you were just in, whether you used {C}/resume{R} to get there or not.""",
 
-"search": f"""{C}/search{R} {G}text{R}  Case-insensitive substring search over
+"search": f"""{C}/search{R} {G}text{R}  Case-insensitive search over
     EVERY session log on this machine, not just the current one — matches
-    both prompts and tool output. Shows one hit per session (the newest
+    both prompts and tool output. Every word must appear, in any order;
+    put the text in double quotes for the exact phrase. Shows one hit per session (the newest
     session first). Pick a number afterward to jump straight into
     {C}/resume{R}-ing that session.""",
 
@@ -397,16 +404,17 @@ def man_page() -> str:
                                  if cmd in entries)
     return f"""
 {B}NAME{R}
-    aurora — micro terminal coding agent (OpenRouter / local llama.cpp)
+    aurora — micro terminal coding agent (OpenRouter / local llama.cpp / Ollama)
 
 {B}SYNOPSIS{R}
     {C}aurora{R} [{Y}--continue{R}] [{Y}--resume ID{R}] [{Y}--classic{R}] [{Y}--debug{R}] [{G}config.yaml{R}]
     {C}aurora{R} {Y}-t{R} {G}"task"{R} [{Y}--yes{R}] [{Y}--json{R}] [{Y}--max-steps{R} {G}N{R}] [{G}config.yaml{R}]
+    {C}aurora{R} {Y}--web{R} [{Y}--bind{R} {G}ADDR{R}] [{Y}--port{R} {G}N{R}] [{Y}--workspace{R} {G}DIR{R}] [{G}config.yaml{R}]
     {C}aurora{R} {Y}key set{R} [{G}ENV_VAR{R}]
     {C}aurora{R} {Y}key status{R} [{G}ENV_VAR{R}]
     {C}aurora{R} {Y}key clear{R} [{G}ENV_VAR{R}{Y}|--all{R}]
     {C}aurora{R} {Y}wipe{R}
-    {C}aurora{R} {Y}--man{R} | {Y}--help{R}
+    {C}aurora{R} {Y}--man{R} | {Y}--help{R} | {Y}--version{R}
 
 {B}DESCRIPTION{R}
     A coding agent in the terminal: one model with a tool loop (read/write/
@@ -451,7 +459,12 @@ def man_page() -> str:
     {Y}--debug{R}       Tint the TUI areas to show their bounds: chat and
                  status bar red (distinct shades); the input line is left
                  untinted.
-    {Y}--man{R}         This manual.
+    {Y}--web{R}         Serve Aurora Lite, the web page, instead of the TUI. Needs
+                 AURORA_WEB_TOKEN (the bearer token the page asks for).
+                 {Y}--bind{R} {G}ADDR{R} (default 127.0.0.1), {Y}--port{R} {G}N{R} (default 9592),
+                 {Y}--workspace{R} {G}DIR{R} (default: the current folder).
+    {Y}--version{R}, {Y}-V{R}  Print the version and exit.
+    {Y}--man{R}, {Y}--help{R}, {Y}-h{R}  This manual.
 
 {B}COMMANDS (inside the REPL){R}  {D}— run `/<command> help` (or `man`) any
     time for the full entry below, without leaving the REPL{R}

@@ -22,7 +22,7 @@ const ctx = {
   location: { origin: ORIGIN },
   fetch: async req => ({ ok: server.status < 300, status: server.status, body: 'b:' + req.url, clone() { return this; }, headers: {} }),
   Headers: class { constructor() {} set() {} }, Response: class { constructor(b) { this.body = b; } },
-  URL, console,
+  URL, console, setTimeout, clearTimeout,   // R685: a service worker has timers
 };
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);

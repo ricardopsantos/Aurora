@@ -192,8 +192,12 @@ impl Tool for Grep {
     fn parallel_safe(&self) -> bool {
         true
     }
-    async fn run(&self, args: &Args, _: &CancellationToken) -> String {
-        grep(arg_str(args, "pattern"), arg_str(args, "path"), Duration::from_secs(GREP_TIMEOUT)).await
+    async fn run(&self, args: &Args, cancel: &CancellationToken) -> String {
+        // R657: Esc ends the search at once (the child is killed on drop); it used to wait for grep's own timeout
+        tokio::select! {
+            _ = cancel.cancelled() => "[grep error: cancelled by user]".into(),
+            out = grep(arg_str(args, "pattern"), arg_str(args, "path"), Duration::from_secs(GREP_TIMEOUT)) => out,
+        }
     }
 }
 

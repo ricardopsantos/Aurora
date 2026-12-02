@@ -268,3 +268,23 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   - R580: at start, the configured models that cannot work on this machine are named in one line (with why), and the picker refuses them instead of switching to a dead model.
   - R581: the personal-string audit (R346) scans the Rust sources too; a Rust test named a real private host.
   - R577: note `created` times are strictly increasing (a same-millisecond tie let a random id pick the Memory note).
+- **R587–R596 — 10 bugs found in a deep dive of the agent tools and the terminal (owner, 2026-11-27).**
+  Tests: `tests/test_bugs_r587_r596.py` and the crates' own tests (`cargo test --workspace`).
+  - R587: an `apply_patch` hunk that only removes lines (no context) takes their newline too; it left a blank line where the text was.
+  - R588: the secret scan redacts the `user:password` of a `scheme://user:password@host` URL (a short password had no shape and too little entropy); the scheme and host stay readable.
+  - R589: `/export` and the copied tool calls fence a body with more backticks than any run inside it; a ``` in tool output closed the fence early.
+  - R590: bash mode's interactive-login hint reads ssh's options (`ssh -p 2222 host`, `ssh -i key host`); an option's value was counted as a remote command.
+  - R591: bash mode looks through `sudo -u postgres psql`, `nice -n 10 htop` and `env -u X vim`; an option's value was taken for the program.
+  - R592: `/commit` drops a Markdown fence or quotes wrapped around the drafted message; they were committed.
+  - R593: the diff `/commit` sends to the model is plain whatever the git config (`--no-color --no-ext-diff`); `color.ui=always` put escape codes in it.
+  - R594: the web page's config editor writes its backups owner-only (0600), like the live file; they were left at the umask's 0644/0664.
+  - R595: doc-skill discovery walks each real directory once; a symlink back up the tree made `/name` hang (exponentially with two).
+  - R596: a SKILL.md's frontmatter ends at a whole `---` line; a `---` inside a value cut the block there and put the rest in the body.
+- **R586 — Every requirement has a parity status (owner, 2026-11-27).** `documents/migration/parity-status.yaml`
+  lists every number up to the highest requirement, NOT_STARTED included; `build_parity.py --check` fails on a
+  number with no entry, so a batch like R557–R581 can no longer show as 25 NOT_STARTED because nobody classified
+  it. A PORTED or PARTIAL row needs a test: a differential `tests/test_rust_*.py`, or for a Rust-internal fix with
+  no Python behaviour to compare, its crate's own tests (`cargo:<crate>`: the number named in a `tests.rs` or below
+  `#[cfg(test)]`). A PARTIAL whose missing part belongs to the front ends (a slash command, a picker) is PORTED
+  for the core, with the note naming the front end's part. Tests: `tests/test_migration_parity_r478.py`.
+

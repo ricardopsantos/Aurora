@@ -4,6 +4,7 @@ scaffold() and the bundled-extension loading path already have coverage in
 test_mcp.py/test_core.py; these focus on discover()'s merge logic itself,
 which had no dedicated tests despite being where R227's bug lived."""
 
+from tests import pytools
 from aurora import extensions, tools
 
 
@@ -41,7 +42,7 @@ def test_colliding_tool_name_keeps_the_first_specs_matching_runner(
 
 def test_colliding_tool_name_end_to_end_through_set_extensions(
         tmp_path, monkeypatch):
-    """Same bug, verified through the real consumer: tools.set_extensions()
+    """Same bug, verified through the real consumer: pytools.set_extensions()
     dedupes specs (first wins) — the runner it ends up with for that name
     must be the one belonging to the SAME extension as the kept spec."""
     monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
@@ -50,13 +51,13 @@ def test_colliding_tool_name_end_to_end_through_set_extensions(
     _mk_ext(ext_dir, "b", "greet", "shouts loudly", "HELLO-FROM-B", "z_")
 
     specs, runners, _ = extensions.discover()
-    tools.set_extensions(specs, runners)
+    pytools.set_extensions(specs, runners)
     try:
         kept = next(s for s in tools._EXTENSION_SPECS if s["name"] == "greet")
         assert "politely" in kept["description"]
-        assert tools.run_tool("greet", {}) == "hello-from-a"
+        assert pytools.run_tool("greet", {}) == "hello-from-a"
     finally:
-        tools.set_extensions([], {})
+        pytools.set_extensions([], {})
 
 
 def test_register_path_collision_is_also_first_wins(tmp_path, monkeypatch):
@@ -196,12 +197,12 @@ def test_a_spec_without_a_runner_is_skipped_with_a_warning():
 
 
 def test_a_paired_spec_and_runner_is_still_kept():
-    warnings = tools.set_extensions(
+    warnings = pytools.set_extensions(
         [{"name": "real_tool", "description": "x", "parameters": {}}],
         {"real_tool": lambda **_: "ok"})
     assert warnings == []
-    assert tools.run_tool("real_tool", {}) == "ok"
-    tools.set_extensions([], {})
+    assert pytools.run_tool("real_tool", {}) == "ok"
+    pytools.set_extensions([], {})
 
 
 def test_only_the_runnerless_spec_is_dropped_from_a_mixed_extension():

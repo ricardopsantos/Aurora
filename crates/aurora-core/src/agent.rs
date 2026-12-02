@@ -21,6 +21,24 @@ use crate::types::{Args, ToolCall, ToolSpec, TurnResult};
 /// What the session log keeps of a tool result or a string argument (R133b).
 const LOG_CLIP: usize = 4000;
 
+/// R654: auto-compact with no summary cuts older messages short only from this full.
+const CLIP_ABOVE_PCT: f64 = 95.0;
+
+/// What one fold did: messages folded and whether a summary replaced them, or nothing for want of a summary.
+enum Fold {
+    Done(usize, bool),
+    NoSummary(String),
+}
+
+/// R706: the front end's `compact` request, answered.
+#[derive(Default)]
+pub struct Compacted {
+    pub folded: usize,
+    pub summarized: bool,
+    /// Why nothing was removed, when a summary was required and none came.
+    pub failure: Option<String>,
+}
+
 pub struct AgentConfig {
     pub model: String,
     /// This turn runs without tools (the model entry's `tools: false`, as the front end sees it).
@@ -193,7 +211,19 @@ impl Agent<'_> {
             return;
         }
         let pct = c.pct();
-        let folded = self.compact_history(cfg, messages, cfg.compaction.keep_recent_tokens).await;
+        // R654: with no summary, history is cut short only when the request would not fit
+        let keep = cfg.compaction.keep_recent_tokens;
+        let folded = match self.fold(cfg, messages, keep, pct < CLIP_ABOVE_PCT).await {
+            Fold::NoSummary(_) => {
+                notice(self.frontend, format!("auto-compact: the model gave no summary — nothing was removed (older messages are cut short only from {CLIP_ABOVE_PCT:.0}% full)"));
+                0
+            }
+            Fold::Done(n, false) if n > 0 => {
+                notice(self.frontend, format!("auto-compact: the model gave no summary — context was at {pct:.0}%, so {n} older message(s) were cut short to make the next request fit"));
+                0
+            }
+            Fold::Done(n, _) => n,
+        };
         if folded > 0 {
             notice(
                 self.frontend,
@@ -210,13 +240,28 @@ impl Agent<'_> {
     /// current model and carry only the summary; a clipped flatten is the
     /// fallback. `keep_recent_tokens = 0` folds everything. Returns messages folded.
     pub async fn compact_history(&self, cfg: &mut AgentConfig, messages: &mut Vec<Value>, keep_recent_tokens: u64) -> usize {
+        match self.fold(cfg, messages, keep_recent_tokens, false).await {
+            Fold::Done(n, _) => n,
+            Fold::NoSummary(_) => 0,
+        }
+    }
+
+    /// R706: `compact_history` for a front end that asks over the protocol.
+    pub async fn compact_request(&self, cfg: &mut AgentConfig, messages: &mut Vec<Value>, keep_recent_tokens: u64, require_summary: bool) -> Compacted {
+        match self.fold(cfg, messages, keep_recent_tokens, require_summary).await {
+            Fold::Done(folded, summarized) => Compacted { folded, summarized, failure: None },
+            Fold::NoSummary(why) => Compacted { failure: Some(why), ..Compacted::default() },
+        }
+    }
+
+    async fn fold(&self, cfg: &mut AgentConfig, messages: &mut Vec<Value>, keep_recent_tokens: u64, require_summary: bool) -> Fold {
         use crate::compact;
         if messages.is_empty() {
-            return 0;
+            return Fold::Done(0, false);
         }
         let cut = if keep_recent_tokens > 0 { compact::cut_index(messages, keep_recent_tokens) } else { messages.len() };
         if cut == 0 {
-            return 0;
+            return Fold::Done(0, false);
         }
         let transcript = compact::flatten_history(&messages[..cut]);
         let budget = compact::summary_budget(cfg.compaction.context_limit, &cfg.system, &messages[cut..]);
@@ -226,13 +271,30 @@ impl Agent<'_> {
         // R562: the summary request honours the turn's cancel (Esc during a fold used to wait for the whole
         // summary); a cancelled or interrupted summary folds nothing
         let cancel = self.frontend.cancel();
-        let summary = match self.provider.turn(req, &|_| {}, cancel).await {
-            Ok(r) if cancel.is_cancelled() || r.stop_reason == "cancelled" => return 0,
+        let mut failure = String::new();
+        let reply = self.provider.turn(req.clone(), &|_| {}, cancel).await;
+        if let Ok(r) = &reply {
+            self.estimate_spend(&req, r);
+            // R712: a summary is paid for too, also one that is then not used
+            self.frontend.event(AgentEvent::Spend {
+                input_tokens: r.input_tokens,
+                output_tokens: r.output_tokens,
+                cached_input_tokens: r.cached_input_tokens,
+            });
+        }
+        let summary = match reply {
+            Ok(r) if cancel.is_cancelled() || r.stop_reason == "cancelled" => return Fold::Done(0, false),
             Ok(r) if r.stop_reason == "interrupted" => String::new(),
             Ok(r) => r.text.trim().to_string(),
-            Err(_) if cancel.is_cancelled() => return 0,
-            Err(_) => String::new(),
+            Err(_) if cancel.is_cancelled() => return Fold::Done(0, false),
+            Err(e) => {
+                failure = e.to_string();
+                String::new()
+            }
         };
+        if require_summary && summary.is_empty() {
+            return Fold::NoSummary(if failure.is_empty() { "the model returned an empty summary".into() } else { failure });
+        }
         let body = if summary.is_empty() {
             let flat = compact::flattened_as_user_message(&messages[..cut]);
             compact::clip_transcript(flat["content"].as_str().unwrap_or(""), budget)
@@ -255,7 +317,7 @@ impl Agent<'_> {
                 ("used_after", json!(cfg.compaction.used)),
             ]),
         );
-        cut
+        Fold::Done(cut, !summary.is_empty())
     }
 
     /// R58: scan `text`; on a hit ask the front end what to do.
@@ -289,6 +351,20 @@ impl Agent<'_> {
         }
     }
 
+    /// R720: a reply without usage (cut, cancelled, or a server that reports none) was paid for all the same.
+    fn estimate_spend(&self, req: &TurnRequest<'_>, r: &TurnResult) {
+        if r.input_tokens > 0 || r.output_tokens > 0 {
+            return;
+        }
+        let tools: usize = req.tools.iter().map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len()).sum();
+        let calls: usize = r.tool_calls.iter().map(|c| c.name.len() + Value::Object(c.arguments.clone()).to_string().len()).sum();
+        self.frontend.event(AgentEvent::Spend {
+            input_tokens: 1 + crate::compact::estimate_tokens(req.system) + req.messages.iter().map(crate::compact::msg_tokens).sum::<u64>() + (tools / crate::compact::CHARS_PER_TOKEN) as u64,
+            output_tokens: crate::compact::estimate_tokens(&r.text) + (calls as u64 + r.reasoning_chars) / crate::compact::CHARS_PER_TOKEN as u64,
+            cached_input_tokens: 0,
+        });
+    }
+
     async fn request(
         &self,
         cfg: &AgentConfig,
@@ -316,13 +392,14 @@ impl Agent<'_> {
         };
         let started = Instant::now();
         let req = TurnRequest { model: &cfg.model, messages, system: &cfg.system, tools: specs };
-        let result = self.provider.turn(req, &sink, fe.cancel()).await;
+        let result = self.provider.turn(req.clone(), &sink, fe.cancel()).await;
         if let Ok(r) = &result {
             turn.last_request_latency = started.elapsed().as_secs_f64();
             if let (Some(t0), true) = (first.get(), r.output_tokens > 0) {
                 turn.gen_tokens += r.output_tokens;
                 turn.gen_secs += t0.elapsed().as_secs_f64();
             }
+            self.estimate_spend(&req, r);
         }
         result
     }
@@ -507,6 +584,7 @@ impl Agent<'_> {
             if round.gate_and_run(cfg).await == RoundEnd::Stopped {
                 round.flush(messages);
                 turn.stopped = true;
+                turn.cancelled = fe.cancel().is_cancelled(); // R713: a question ended by the cancel, not by its answer
                 return turn;
             }
             let cancelled = fe.cancel().is_cancelled();
@@ -580,13 +658,25 @@ struct Round<'r, 'a> {
 const REPEAT_ROUNDS_STOP: u32 = 3;
 const REPEAT_NOTE: &str = "\n[note: you already ran this exact call with this exact result — do not repeat it; use the result above or give your final answer]";
 
+/// Python's text for a call refused by plan mode (R339).
+const PLAN_REFUSAL: &str = "[plan mode — not run. Nothing that changes state runs until the user turns it off. Put this step in your plan instead.]";
+
 fn call_key(call: &ToolCall) -> String {
     let sorted: std::collections::BTreeMap<&String, &Value> = call.arguments.iter().collect();
     format!("{}\u{0}{}", call.name, serde_json::to_string(&sorted).unwrap_or_default())
 }
 
 impl Round<'_, '_> {
-    fn finish(&mut self, idx: usize, output: String) {
+    async fn finish(&mut self, idx: usize, output: String) {
+        if idx == self.calls.len() - 1 {
+            // R639: what was typed mid-turn rides on the round's last result, after any guidance
+            for line in self.agent.frontend.steer().await {
+                if !self.guidance.is_empty() {
+                    self.guidance.push_str(" / ");
+                }
+                self.guidance.push_str(&line);
+            }
+        }
         self.answer(idx, output, true);
     }
 
@@ -665,10 +755,24 @@ impl Round<'_, '_> {
                 return RoundEnd::Done;
             }
             let gated = a.tools.needs_approval(&call.name, &call.arguments);
+            // R339/R674: before the rules, so that neither an allow rule nor auto-approve gets past plan mode
+            if gated {
+                let planning = fe.plan_mode().await;
+                if fe.cancel().is_cancelled() {
+                    notice(fe, "interrupted");
+                    self.skip(idx, "[skipped: interrupted]");
+                    return RoundEnd::Done;
+                }
+                if planning {
+                    self.gate(&call.name, "plan_mode", "");
+                    self.finish(idx, PLAN_REFUSAL.into()).await;
+                    continue;
+                }
+            }
             if gated && a.policy.is_denied(&call.name, &call.arguments) {
                 notice(fe, format!("denied by policy: {}", call.name));
                 self.gate(&call.name, "denied_policy", "");
-                self.finish(idx, "[denied by policy]".into());
+                self.finish(idx, "[denied by policy]".into()).await;
                 continue;
             }
             let allowed = gated && a.policy.is_allowed(&call.name, &call.arguments);
@@ -706,7 +810,7 @@ impl Round<'_, '_> {
                             notice(fe, format!("always-deny added: {} · {rule}", call.name));
                         }
                         self.gate(&call.name, "always_deny", &rule);
-                        self.finish(idx, "[denied by policy]".into());
+                        self.finish(idx, "[denied by policy]".into()).await;
                         continue;
                     }
                     Approval::Stop => {
@@ -717,7 +821,7 @@ impl Round<'_, '_> {
                     }
                     Approval::Steer(note) => {
                         self.gate(&call.name, "steered", &note);
-                        self.finish(idx, format!("[not run — user guidance: {note}]"));
+                        self.finish(idx, format!("[not run — user guidance: {note}]")).await;
                         continue;
                     }
                     Approval::AutoApproveOn => {
@@ -728,7 +832,7 @@ impl Round<'_, '_> {
                     Approval::Deny(note) => {
                         self.gate(&call.name, "denied", &note);
                         let out = if note.is_empty() { "[denied by user]".to_string() } else { format!("[denied by user: {note}]") };
-                        self.finish(idx, out);
+                        self.finish(idx, out).await;
                         continue;
                     }
                 }
@@ -756,8 +860,21 @@ impl Round<'_, '_> {
                 }
             }
             if gated {
-                if let Some(cp) = &cfg.checkpoints {
-                    cp.before_mutation(&call.name, &call.arguments, &cfg.turn_prompt);
+                if let Some(cp) = cfg.checkpoints.clone() {
+                    // R664: a snapshot of a big tree takes a while, and it must not hold up Esc: it runs on its own
+                    // thread (and finishes there), and a cancelled turn runs nothing after it
+                    let (name, args, prompt) = (call.name.clone(), call.arguments.clone(), cfg.turn_prompt.clone());
+                    let job = tokio::task::spawn_blocking(move || cp.before_mutation(&name, &args, &prompt));
+                    tokio::select! {
+                        biased;
+                        _ = fe.cancel().cancelled() => {}
+                        _ = job => {}
+                    }
+                    if fe.cancel().is_cancelled() {
+                        notice(fe, "interrupted");
+                        self.skip(idx, "[skipped: interrupted]");
+                        return RoundEnd::Done;
+                    }
                 }
             }
             let output = match prefetched.remove(&idx) {
@@ -781,7 +898,7 @@ impl Round<'_, '_> {
             let key = call_key(call);
             let shown = if self.last.get(&key) == Some(&output) { format!("{output}{REPEAT_NOTE}") } else { output.clone() };
             self.this.insert(key, output);
-            self.finish(idx, shown);
+            self.finish(idx, shown).await;
         }
         RoundEnd::Done
     }

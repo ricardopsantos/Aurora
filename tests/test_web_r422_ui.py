@@ -18,7 +18,7 @@ def test_r422_note_tabs(browser, app, w, h, mobile):
     if mobile and not page.is_visible("#notes-btn"):
         page.click("#sb-toggle")
     page.click("#notes-btn"); page.wait_for_selector("#note-list .n")
-    assert page.locator("#note-tabs .tab[aria-selected=true]").inner_text() == "Personal"
+    assert page.locator("#note-tabs .tab[aria-selected=true]").inner_text().startswith("Personal")   # R613: followed by its token total
     page.click("#note-tabs .tab[data-type=skills]"); page.wait_for_function("document.getElementById('note-type').value === 'skills' && !document.getElementById('note-edit').hidden")   # R433: an empty tab opens a new note
     page.fill("#note-title", "Send mail"); page.wait_for_timeout(1000)
     assert page.evaluate(OVERFLOW) <= 0

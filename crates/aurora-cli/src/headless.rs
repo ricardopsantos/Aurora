@@ -22,12 +22,26 @@ pub struct Headless {
     ask: bool,
     state: Mutex<State>,
     cancel: CancellationToken,
+    /// R712: the daily limit and what prices a reply.
+    spend: Option<(aurora_storage::spend::DailySpend, String)>,
     /// Serialises prompts: one question on the terminal at a time.
     tty: tokio::sync::Mutex<()>,
 }
 
+/// R717: what the model wrote cannot drive the terminal it is shown on (Python `colors.visible`).
+fn visible(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
 fn first_line(s: &str, n: usize) -> String {
-    s.trim().lines().next().unwrap_or("").chars().take(n).collect()
+    visible(s).trim().lines().next().unwrap_or("").chars().take(n).collect()
 }
 
 /// Ask on the controlling terminal (not stdin: `-t -` may have consumed it).
@@ -42,7 +56,16 @@ fn tty_prompt(text: &str) -> Option<String> {
 
 impl Headless {
     pub fn new(as_json: bool, ask: bool) -> Self {
-        Self { as_json, ask, state: Mutex::new(State::default()), cancel: CancellationToken::new(), tty: tokio::sync::Mutex::new(()) }
+        Self { as_json, ask, state: Mutex::new(State::default()), cancel: CancellationToken::new(), spend: None, tty: tokio::sync::Mutex::new(()) }
+    }
+
+    pub fn limit_spend(&mut self, spend: aurora_storage::spend::DailySpend, model: &str) {
+        self.spend = Some((spend, model.to_string()));
+    }
+
+    /// Why the run may not spend more.
+    pub fn over_budget(&self) -> Option<String> {
+        self.spend.as_ref().and_then(|(s, _)| s.over())
     }
 
     pub fn cancel_token(&self) -> CancellationToken {
@@ -81,6 +104,7 @@ impl Headless {
 
     fn ask_on_tty(&self, tool: &str, args: &Args, preview: &str) -> Approval {
         let shown = if preview.is_empty() { Value::Object(args.clone()).to_string() } else { preview.to_string() };
+        let shown = visible(&shown);
         let question = format!("\n── approve {tool} ──\n{}\nAllow? [y] once  [a] always  [t] this session  [n] no  [d] always deny  [s] stop  [c] comment  [o] yes to all: ", shown.trim_end());
         match tty_prompt(&question).as_deref().map(str::to_lowercase).as_deref() {
             Some("y" | "yes") => Approval::Once,
@@ -114,7 +138,12 @@ impl Frontend for Headless {
                     let _ = out.flush();
                 }
             }
-            AgentEvent::Think { .. } | AgentEvent::Usage { .. } => {}
+            AgentEvent::Think { .. } => {}
+            AgentEvent::Usage { input_tokens, output_tokens, cached_input_tokens } | AgentEvent::Spend { input_tokens, output_tokens, cached_input_tokens } => {
+                if let Some((s, model)) = &self.spend {
+                    s.add(aurora_providers::cost_for(model, input_tokens, output_tokens, cached_input_tokens).unwrap_or(0.0));
+                }
+            }
             AgentEvent::ToolStart { name, args } => {
                 let mut st = self.state.lock().expect("state lock");
                 st.tools += 1;
@@ -125,8 +154,9 @@ impl Frontend for Headless {
             AgentEvent::ToolResult { name, output, .. } => {
                 {
                     let mut st = self.state.lock().expect("state lock");
-                    match st.calls.last_mut() {
-                        Some(c) if c.get("result").is_none() && c["name"] == name => {
+                    // R657: parallel reads all start before the first result, so match the oldest open call
+                    match st.calls.iter_mut().find(|c| c.get("result").is_none() && c["name"] == name) {
+                        Some(c) => {
                             c["result"] = json!(output.chars().take(2000).collect::<String>())
                         }
                         // a call that never started (denied, skipped) is still a call the model made
@@ -140,7 +170,7 @@ impl Frontend for Headless {
                 eprintln!("  → {shown}");
             }
             AgentEvent::Notice { message } => {
-                eprintln!("· {message}");
+                eprintln!("· {}", visible(&message));
                 if ["stopped", "interrupted", "provider error"].iter().any(|p| message.starts_with(p)) {
                     self.fail(&message);
                 }
@@ -183,6 +213,10 @@ impl Frontend for Headless {
     async fn ask_continue(&self, iterations: u32) -> Continue {
         self.fail(&format!("step cap reached after {iterations} iterations"));
         Continue::Stop
+    }
+
+    async fn budget(&self) -> Option<(bool, String)> {
+        self.over_budget().map(|m| (true, m))
     }
 
     fn cancel(&self) -> &CancellationToken {

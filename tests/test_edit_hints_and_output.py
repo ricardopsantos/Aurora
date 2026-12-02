@@ -1,12 +1,13 @@
 """R309 (edit-failure hints) and R310 (command output keeps head AND tail)."""
 
+from tests import pytools
 from aurora import tools
 
 
 def _edit(tmp_path, content, old):
     f = tmp_path / "f.txt"
     f.write_bytes(content)
-    out = tools.edit_file(str(f), old, "X")
+    out = pytools.edit_file(str(f), old, "X")
     assert f.read_bytes() == content
     return out
 
@@ -47,22 +48,22 @@ def test_command_output_keeps_head_and_tail():
 
 
 def test_run_command_end_marker_survives_and_exit_reported():
-    out = tools.run_command(
+    out = pytools.run_command(
         "echo START; seq 1 200000; echo 'FINAL: 3 failed'; exit 3")
     assert out.startswith("START")
     assert "FINAL: 3 failed" in out and "omitted from the middle" in out
     assert out.endswith("[exit 3]")
-    assert len(out) < tools.COMMAND_RESULT_LIMIT + 300
+    assert len(out) < pytools.COMMAND_RESULT_LIMIT + 300
 
 
 def test_under_cap_unchanged():
-    assert tools.run_command("echo hi") == "hi"
+    assert pytools.run_command("echo hi") == "hi"
 
 
 def _patch(tmp_path, content, diff):
     f = tmp_path / "p.txt"
     f.write_bytes(content)
-    out = tools.apply_patch(str(f), diff)
+    out = pytools.apply_patch(str(f), diff)
     assert f.read_bytes() == content
     return out
 
@@ -86,20 +87,20 @@ def test_first_line_hint_needs_one_whole_line_match(tmp_path):
 
 
 def test_timed_out_command_output_is_limited():
-    old = tools.COMMAND_TIMEOUT
-    tools.set_command_timeout(1)
+    old = pytools.COMMAND_TIMEOUT
+    pytools.set_command_timeout(1)
     try:
-        out = tools.run_command("echo START; yes ABCDEFGH")
+        out = pytools.run_command("echo START; yes ABCDEFGH")
     finally:
-        tools.set_command_timeout(old)
+        pytools.set_command_timeout(old)
     assert out.startswith("START") and "[timeout after" in out
-    assert len(out) < tools.COMMAND_RESULT_LIMIT + 300
+    assert len(out) < pytools.COMMAND_RESULT_LIMIT + 300
 
 
 def test_cancelled_command_output_is_limited():
-    out = tools._cancelled_text(tools.CommandCancelled("y\n" * 200_000))
+    out = pytools._cancelled_text(pytools.CommandCancelled("y\n" * 200_000))
     assert "omitted from the middle" in out and "[cancelled by user" in out
-    assert len(out) < tools.COMMAND_RESULT_LIMIT + 300
+    assert len(out) < pytools.COMMAND_RESULT_LIMIT + 300
 
 
 def test_skill_output_is_limited(tmp_path):

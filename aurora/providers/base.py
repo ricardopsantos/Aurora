@@ -40,9 +40,19 @@ class TurnResult:
     reasoning_chars: int = 0
 
 
+def usage_of(result, sent_chars: int, think_chars: int = 0) -> tuple[int, int, int]:
+    """(input, output, cached input) of a reply; estimated when it carries none (cut, cancelled, not reported): it was
+    paid for all the same (R720)."""
+    got = (result.input_tokens or 0, result.output_tokens or 0, getattr(result, "cached_input_tokens", 0) or 0)
+    if got[0] or got[1]:
+        return got
+    return (1 + sent_chars // 4, (len(result.text or "") + max(think_chars, getattr(result, "reasoning_chars", 0) or 0)) // 4, 0)
+
+
 def side_completion(provider, model: str, prompt: str, *,
                     cancel: Callable[[], bool] | None = None,
-                    reasoning_fallback: bool = False) -> str:
+                    reasoning_fallback: bool = False,
+                    spend: Callable[[int, int, int], None] | None = None) -> str:
     """R255: a one-off, tool-free completion that is NOT part of the
     conversation — the shape behind the approval gate's "explain" (R103),
     `gitcommit.draft_message` and the compact summarizer.
@@ -89,6 +99,8 @@ def side_completion(provider, model: str, prompt: str, *,
                                cancel or (lambda: False))
     finally:
         provider.on_think = previous
+    if spend is not None:                 # R712: a side completion is paid for too
+        spend(*usage_of(result, len(prompt), sum(map(len, reasoning))))
     text = (result.text or "").strip()
     if text or not reasoning_fallback:
         return text

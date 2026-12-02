@@ -65,6 +65,7 @@ mod tests {
         assert!(b.finish().is_none());
     }
 
+    // R557: one scan of the new bytes per chunk, a partial line carried over
     #[test]
     fn many_lines_in_one_chunk_and_a_carried_partial() {
         let mut b = LineBuffer::default();

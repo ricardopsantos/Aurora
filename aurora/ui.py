@@ -273,6 +273,10 @@ class TerminalFrontend:
                 print(f"  {dim(V(k))}: {V(v)}")
         else:
             print(f"  {BOLD}{V(args.get('path', ''))}{RESET}")
+            if not diff:                # R699: an extension's tool has no diff: what it is called with is what is approved
+                for k, v in args.items():
+                    if k != "path":
+                        print(f"  {dim(V(k))}: {V(v)}")
         if diff:
             print(colour_diff(V(diff)))
         # R335: say how far "always" reaches before it is saved
@@ -428,10 +432,10 @@ def select(prompt: str, options: list[tuple[str, str]],
             if default_index is not None:
                 return options[default_index][0]
             continue
-        if raw.isdigit() and 1 <= int(raw) <= len(options):
+        if raw.isdecimal() and 1 <= int(raw) <= len(options):
             return options[int(raw) - 1][0]
         if raw.lower() in valid_keys:
-            return raw.lower()
+            return next(k for k, _ in options if k.lower() == raw.lower())
         print(f"  {DIM}invalid choice — enter a number 1-{len(options)}{RESET}")
 
 
@@ -511,6 +515,11 @@ def _expand_newlines(text: str) -> str:
         out.append("\\")
         i += 1
     return "".join(out)
+
+
+def _typed_line(line: str) -> str:
+    """R699: one submitted line of the classic REPL: a shell line is kept as typed, prose expands \\n and \\br."""
+    return line.strip() if line.lstrip().startswith("!") else _expand_newlines(line).strip()
 
 
 _FOOTER_HINT = (" / commands · ! bash · \\n/\\br newline"
@@ -643,8 +652,12 @@ def _prompt_and_store_key(engine: Engine, env: str) -> None:
     if cmd:
         print(f"fetch {env} by running:\n  {cmd}")
         if confirm("Run the fetch command?", default_yes=False):
-            r = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
-                              text=True, timeout=120)
+            try:
+                r = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
+                                  text=True, errors="replace", timeout=120)
+            except (OSError, subprocess.SubprocessError) as e:     # R658
+                r = subprocess.CompletedProcess(cmd, 1, "")
+                print(f"fetch failed: {e.__class__.__name__}")
             val = r.stdout.strip().splitlines()[-1].strip() if r.stdout.strip() else ""
             if not val:
                 print("fetch produced no output — falling back to manual entry")
@@ -996,15 +1009,25 @@ def _budget_cmd(engine: Engine, arg: str) -> None:
     `/budget day 5` caps each day at $5 (persisted); `/budget off` and
     `/budget day off` clear them."""
     words = arg.split()
+
+    def usd(w: str) -> float:
+        # R600: the web page's rule (R518): a number of dollars from 0 to 10,000. `nan` read as no limit, `inf`
+        # as "of $inf", and `-5` turned the cap off without saying so; `$5` was refused though it is how people write it.
+        if w.lower() == "off":
+            return 0.0
+        v = float(w.removeprefix("$"))
+        if not 0 <= v <= 10_000:        # NaN fails this too
+            raise ValueError
+        return v
     try:
         if words and words[0].lower() == "day" and len(words) == 2:
-            engine.set_daily_budget(0.0 if words[1].lower() == "off" else float(words[1]))
+            engine.set_daily_budget(usd(words[1]))
         elif len(words) == 1:
-            engine.set_session_budget(0.0 if words[0].lower() == "off" else float(words[0]))
+            engine.set_session_budget(usd(words[0]))
         elif words:
             raise ValueError
     except ValueError:
-        print("· usage: /budget [<usd>|off] | /budget day <usd>|off")
+        print("· usage: /budget [<usd>|off] | /budget day <usd>|off  (dollars from 0 to 10000; 0 or off = no limit)")
         return
 
     def line(label, spent, cap):
@@ -1121,7 +1144,7 @@ COMMAND_INFO = {
     "redact":    "secret detection on|off · allowlist [clear] (persisted)",
     "cost":      "per-model token + $ breakdown across every session on this machine",
     "context":   "cost tree — this session as turns, tokens, tools and $",
-    "cache":     "prompt caching on|off — stops re-billing the system prompt",
+    "cache":     "prompt caching on|off — the cache marker on a long system prompt",
     "autocompact": "silently fold older history near the context limit on|off",
     "fallback":  "retry a failed turn on the next configured model on|off (persisted)",
     "try":       "<task> — run it in a throwaway git worktree, then apply or discard the diff",
@@ -1169,7 +1192,7 @@ COMMANDS = list(COMMAND_INFO)
 # file and qualifies; it writes a fresh transcript, not shared session state.
 SIDE_SAFE_COMMANDS = frozenset({
     "status", "cost", "context", "diff", "skills", "extensions",
-    "allowlist", "denylist", "plan", "auto-approve", "budget", "try", "copy", "export",
+    "allowlist", "denylist", "plan", "auto-approve", "budget", "copy", "export",
     "help", "sessions",
 })
 
@@ -1303,8 +1326,7 @@ def _run_bootstrap(engine: Engine, fe: TerminalFrontend, redownload: bool = Fals
             # whatever came back over the wire.
             print(dim(f"· fetched content differs from the cached copy "
                       f"({len(old_text)} → {len(new_text)} chars):"))
-            print(new_text[:2000] + ("\n…[truncated]" if len(new_text) > 2000
-                                     else ""))
+            print(visible(new_text))               # R699: all of it, nothing hidden
             return confirm("Use this fetched version?")
 
         try:
@@ -1328,7 +1350,7 @@ def _run_bootstrap(engine: Engine, fe: TerminalFrontend, redownload: bool = Fals
         print(f"{YELLOW}· this project's bootstrap prompt [{source}] has not "
               f"been approved on this machine (or changed since). It runs "
               f"as a tool-enabled turn:{RESET}")
-        print(text[:4000] + ("\n…[truncated]" if len(text) > 4000 else ""))
+        print(visible(text))                       # R699: all of it, nothing hidden
         if not confirm("Trust and run this project bootstrap prompt?",
                        default_yes=False):
             print("· skipped — not trusted")
@@ -1376,7 +1398,7 @@ def _bootstrap_cmd(engine: Engine, fe: TerminalFrontend, arg: str) -> None:
             # show it before it's saved so a compromised URL or a redirect
             # attack doesn't get a free pass on the one tap that matters.
             print(dim(f"· fetched {len(text)} chars:"))
-            print(text[:2000] + ("\n…[truncated]" if len(text) > 2000 else ""))
+            print(visible(text))                   # R699
             if not confirm("Save and use this bootstrap prompt?"):
                 print("· discarded — nothing saved")
                 return
@@ -1407,8 +1429,7 @@ def _bootstrap_cmd(engine: Engine, fe: TerminalFrontend, arg: str) -> None:
                     print(f"· download failed: {e}")
                     return
                 print(dim(f"· fetched {len(text)} chars:"))
-                print(text[:2000] +
-                     ("\n…[truncated]" if len(text) > 2000 else ""))
+                print(visible(text))               # R699
                 if not confirm("Save and use this bootstrap prompt?"):
                     print("· discarded — nothing saved")
                     return
@@ -1476,9 +1497,13 @@ def _commit_cmd(engine: Engine, fe: TerminalFrontend, arg: str) -> None:
         # new content off disk, the same R58 gate every other path to the
         # model passes (prompt, tool output, quick_ask per R254g). Scanned
         # as SENT: the draft only ever sees the first _DRAFT_DIFF_CAP chars.
-        from . import secrets as secretscan
+        from . import secrets as secretscan, turncore
         sent = diff[:gitcommit._DRAFT_DIFF_CAP]
-        matches = secretscan.scan(sent, engine.secret_allowlist)
+        try:
+            matches = secretscan.scan(sent, engine.secret_allowlist)
+        except turncore.CoreUnavailable as e:      # R707
+            print(f"· not sending the diff to the model, it could not be checked for secrets: {e}")
+            matches, draft_diff = [], None
         if matches:
             decision = engine._secret_challenge(fe, "commit diff", matches,
                                                 source_text=sent)
@@ -1497,10 +1522,13 @@ def _commit_cmd(engine: Engine, fe: TerminalFrontend, arg: str) -> None:
             print(f"· draft failed: {e} — enter a message yourself")
 
     while True:
-        print(f"\n{BOLD}commit message:{RESET}\n  " + (message or "(empty)"))
+        # R599: every line of the message is shown indented (a drafted body used to start at column 0)
+        print(f"\n{BOLD}commit message:{RESET}\n"
+              + "\n".join("  " + ln for ln in (message or "(empty)").split("\n")))
         choice = select("Commit with this message?", [
             ("y", "Yes, commit"),
-            ("e", "Edit the message"),
+            ("e", "Edit the summary line"),
+            ("b", "Edit the body (several lines)"),
             ("n", "Cancel — leave changes staged"),
         ])
         if choice == "y":
@@ -1510,9 +1538,17 @@ def _commit_cmd(engine: Engine, fe: TerminalFrontend, arg: str) -> None:
             print(f"· {gitcommit.commit(message, cwd)}")
             return
         if choice == "e":
-            edited = input("new message: ").strip()
+            edited = input("new summary line: ").strip()
             if edited:
-                message = edited
+                message = gitcommit.with_summary(message, edited)
+            continue
+        if choice == "b":
+            print(dim("· type the body a line at a time; a line with only . ends it "
+                      "(an empty body removes it)"))
+            body: list[str] = []
+            while (ln := input("body: ")) != ".":
+                body.append(ln.rstrip())
+            message = gitcommit.with_body(message, "\n".join(body))
             continue
         print("· cancelled — changes remain staged")
         return
@@ -1574,7 +1610,7 @@ def _rewind_cmd(arg: str) -> None:
     raw = input("restore # (empty cancels): ").strip()
     if not raw:
         return
-    if raw.isdigit() and 1 <= int(raw) <= len(rows):
+    if raw.isdecimal() and 1 <= int(raw) <= len(rows):
         target = rows[int(raw) - 1]
         if confirm(f"Restore {target['id']}? Files changed since will be lost "
                    f"(a pre-rewind checkpoint is kept).", default_yes=False):
@@ -1809,7 +1845,7 @@ def _copy_cmd(engine: Engine, fe: TerminalFrontend, arg: str) -> None:
         if not text:
             print("· no reply in the last turn to copy")
             return
-    elif what.isdigit():
+    elif what.isdecimal():
         n = int(what)
         text, label = _outbound(engine.nth_response(n)), (
             "last response" if n == 1 else f"response {n} back")
@@ -1859,7 +1895,8 @@ def _persist_display(engine: Engine, key: str, on: bool) -> None:
 def _handle_command(engine: Engine, fe: TerminalFrontend, line: str) -> bool:
     """Returns False to exit the REPL."""
     cmd, _, arg = line[1:].partition(" ")
-    cmd, arg = cmd.strip().lower(), arg.strip()
+    typed = cmd.strip()
+    cmd, arg = typed.lower(), arg.strip()
     cmd, arg = _resolve_copy_alias(cmd, arg)                 # R453
 
     # `/<cmd> help` (alias `man`) — feature request, 2026-07-27: works for
@@ -1901,7 +1938,13 @@ def _handle_command(engine: Engine, fe: TerminalFrontend, line: str) -> bool:
         if bootstrap.load(".")[0] and confirm("Re-run bootstrap?"):
             _run_bootstrap(engine, fe)
     elif cmd == "compact":
-        n = engine.compact_history(notify=fe.notify)
+        fe.cancel_event.clear()
+        from .engine import CompactFailed
+        try:
+            n = engine.compact_history(notify=fe.notify, cancel=fe.cancelled)     # R658: Esc stops it
+        except CompactFailed as e:                                                # R706
+            print(f"· not compacted: {e} — nothing was removed")
+            return
         print(f"· compacted {n} messages into one" if n else "· nothing to compact")
     elif cmd == "copy":
         _copy_cmd(engine, fe, arg)
@@ -2041,6 +2084,7 @@ def _handle_command(engine: Engine, fe: TerminalFrontend, line: str) -> bool:
         print(f"  {mark} {engine.current.get('model')} — {h['detail']}")
         for line in diagnosis_lines(engine, h):
             print(line)
+        print(core_line(engine))                                      # R584
     elif cmd == "allowlist" and arg.strip().lower() in ("audit", "prune"):
         found = approve.audit()
         if not found:
@@ -2096,14 +2140,14 @@ def _handle_command(engine: Engine, fe: TerminalFrontend, line: str) -> bool:
         for i, (sid, mtime, first) in enumerate(rows, 1):
             print(f"  {i}. {sid}  {mtime}  {first}")
         raw = input("session #: ").strip()
-        if raw.isdigit() and 1 <= int(raw) <= len(rows):
+        if raw.isdecimal() and 1 <= int(raw) <= len(rows):
             sid = rows[int(raw) - 1][0]
             n = engine.resume_from(sid)
             print(f"· resumed {sid} ({n} turns)")
         elif raw:
             print("· no such session — enter a number from the list, or empty to cancel")
     elif cmd == "sessions":
-        limit = int(arg) if arg.isdigit() else 20
+        limit = int(arg) if arg.isdecimal() else 20
         rows = sessions.list_sessions(limit=limit)
         if not rows:
             print("· no past sessions")
@@ -2122,7 +2166,7 @@ def _handle_command(engine: Engine, fe: TerminalFrontend, line: str) -> bool:
         for i, (sid, mtime, event, snippet) in enumerate(rows, 1):
             print(f"  {i}. {sid}  {mtime}  ({event}) …{snippet}…")
         raw = input("resume session #, or empty to cancel: ").strip()
-        if raw.isdigit() and 1 <= int(raw) <= len(rows):
+        if raw.isdecimal() and 1 <= int(raw) <= len(rows):
             sid = rows[int(raw) - 1][0]
             n = engine.resume_from(sid)
             print(f"· resumed {sid} ({n} turns)")
@@ -2206,8 +2250,10 @@ def _handle_command(engine: Engine, fe: TerminalFrontend, line: str) -> bool:
         _run_turn(engine, fe, line)
     else:  # /name args → a skill (R11), or a doc skill (R247)
         base_dir = engine.cfg.get("_base_dir")
-        if cmd in skills.discover(base_dir):
-            print(skills.run(cmd, arg, base_dir))
+        found = skills.discover(base_dir)
+        name = typed if typed in found else cmd        # R658: a skill file may have capitals in its name
+        if name in found:
+            print(skills.run(name, arg, base_dir))
         elif (skills.load_doc(cmd, engine.cfg.get("doc_skill_roots")) is None
               and starts_with_path(line)):
             # R453: `/tmp is full` — no skill by that name, and the word is an
@@ -2315,6 +2361,17 @@ def _offer_model_picker(engine: Engine, fe, health: dict) -> None:
         pass
 
 
+def core_line(engine: Engine) -> str:
+    """R584: `  core     …` — which agent loop the turns run on, and the binary; yellow when it is not the
+    release core that is the default. Shared by both front ends' startup header and `/status`."""
+    from . import turncore
+    try:
+        text, warn = turncore.active().describe(engine)
+    except Exception as e:                       # a header line must never stop the session from starting
+        text, warn = f"unknown ({e.__class__.__name__})", True
+    return f"  core     {YELLOW}{text}{RESET}" if warn else f"  core     {dim(text)}"
+
+
 def diagnosis_lines(engine: Engine, health: dict) -> list[str]:
     """R345: the `cause:` / `fix:` lines under a failed model line (empty when
     the backend is fine). Shared by the startup header (both front ends) and
@@ -2351,6 +2408,7 @@ def _banner(engine: Engine) -> dict:
                   f"{RESET}  "
                   f"{mark} {dim(h['detail'])}",
                   *diagnosis_lines(engine, h),
+                  core_line(engine),                                  # R584
                   f"  cwd      {os.getcwd()}",
                   f"  session  {engine.session.id}"
                   + (dim(f"  ({len(engine.messages)} messages resumed)")
@@ -2385,7 +2443,7 @@ def run(engine: Engine) -> None:
         bp_url = bootstrap.source_url(".")
         print(f"{YELLOW}bootstrap prompt{RESET} [{bp_source}] "
               + dim(f"{len(bp_text)} chars"))
-        print(dim(f"  “{_short(first, 70)}”"))
+        print(dim(f"  “{_short(visible(first), 70)}”"))
         try:
             choice = _bootstrap_run_choice(bp_url)
         except (EOFError, KeyboardInterrupt):
@@ -2415,7 +2473,7 @@ def run(engine: Engine) -> None:
     @kb.add("space")
     def _(event):
         buf = event.current_buffer
-        if _expand_typed_newline(buf):
+        if not buf.text.lstrip().startswith("!") and _expand_typed_newline(buf):     # R699
             return
         buf.insert_text(" ")
 
@@ -2448,7 +2506,7 @@ def run(engine: Engine) -> None:
             continue  # Ctrl+C at the prompt: just redraw (R17)
         except EOFError:
             break
-        line = _expand_newlines(line).strip()
+        line = _typed_line(line)
         if not line:
             continue
         if line == "?":  # same gesture as ! for bash mode
@@ -2456,8 +2514,13 @@ def run(engine: Engine) -> None:
             continue
         if line.startswith("!"):  # local bash, no LLM (R10)
             from . import tools as _tools
-            subprocess.run(line[1:], shell=True,                # R452: bash
-                           executable=_tools._shell_executable())
+            try:
+                subprocess.run(line[1:], shell=True,                # R452: bash
+                               executable=_tools._shell_executable())
+            except KeyboardInterrupt:      # R658: Ctrl+C stops the command, not Aurora
+                print()
+            except OSError as e:
+                print(f"{RED}✗ {e}{RESET}")
             continue
         # R214: a prompt anywhere UNDER here (a menu, a guidance comment, a
         # paste) reads stdin too, and its EOF used to escape `run()` entirely
@@ -2472,6 +2535,10 @@ def run(engine: Engine) -> None:
             _run_turn(engine, fe, line)
         except EOFError:
             break
+        except KeyboardInterrupt:          # R658: Ctrl+C at a question drops the command, not the session
+            print(dim("· cancelled"))
+        except Exception as e:             # R658: as the TUI's worker does
+            print(f"\n{RED}✗ {e.__class__.__name__}: {e}{RESET}")
 
     print(f"\nResume this session with:\n  aurora --resume {engine.session.id}")
     print("bye")

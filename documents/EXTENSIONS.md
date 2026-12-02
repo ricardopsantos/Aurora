@@ -2,8 +2,8 @@
 
 Drop a `.py` file into `~/.aurora/extensions/` and its tools become available
 to the model. There's no new API to learn: an extension uses the same `SPEC`
-and `RUNNERS` shape as Aurora's built-in tools (`aurora/context.py`) and its
-bundled extensions.
+and `RUNNERS` shape as Aurora's bundled extensions
+(`aurora/extensions_bundled/`).
 
 ## The simplest extension
 
@@ -81,16 +81,57 @@ the session carries on. The error is added as a plain string to
 prints anything itself, because it runs on the engine side, which does no
 terminal output.
 
+### In a turn (the Rust core)
+
+The Rust core doesn't import Python. It starts `python -m aurora.exthost`
+once, when the core starts, and calls the extensions' tools through it
+([EXTENSIONS_PROTOCOL.md](EXTENSIONS_PROTOCOL.md)). The bundled and your own
+extensions load this way unchanged, with two differences:
+
+- `register(engine)` gets a stand-in with only `cfg` (the parsed
+  `config.yaml`) and `runtime` (`cfg["runtime"]`). An extension that reads
+  anything else from the engine does not work.
+- What an extension prints during a call goes to stderr, not the screen.
+
+The host runs on Aurora's own Python (`AURORA_PYTHON` overrides it). If it
+can't start, the session has no extension tools and a warning says why; the
+turn still runs.
+
 ## Security
 
-Extensions run with Aurora's own permissions and can run any code. Only
-install extensions you trust. There is no sandbox and no permission model
-narrower than "whatever the user running Aurora can do".
+Extensions can run any code: only install ones you trust. On Linux, with
+bubblewrap and `runtime.sandbox: all`, the ones in `~/.aurora/extensions/` run
+in the command sandbox, in a process of their own (R721).
+`runtime.extension_sandbox: false` turns that off. Without it, and always on
+macOS, for `runtime.sandbox: web` or `off`, and for Aurora's bundled extensions,
+they run with your own permissions.
+
+What that means for a file in `~/.aurora/extensions/` (R714):
+
+| | |
+|---|---|
+| Identity and trust | The file's presence in the folder is the trust. No signature, no list, no permission asked when it loads. A project's folder is never searched. |
+| Files, network, subprocesses | In the sandbox: the machine read-only, the workspace writable, secret folders and `AURORA_HOME` hidden (the extensions' own folder is readable), network unless `sandbox_network: false`. Unsandboxed: everything you can reach. |
+| Environment | Aurora's, so any key kept in an environment variable. In the sandbox the ones `providers` names as keys are left out. |
+| Credentials | In the sandbox: the config without `providers` and `mcp_servers`, no key store, no keyring. Unsandboxed: the parsed config, the key store and the keyring. |
+| Other extensions | Yours share one process, apart from the bundled ones: one can read or change another. The first to define a tool name keeps it; a built-in tool cannot be replaced. |
+| The core | Separate process; only protocol lines cross. What a tool prints never reaches the protocol. |
+| Approval | A tool runs without asking, except `mcp_*` and some `web_fetch` calls. |
+| Time | Loading: 20 s a file, 38 s together; one that hangs is skipped with a warning and the rest load. One that also holds Python's interpreter lock costs all of yours, after 45 s, never the bundled ones. A call has `runtime.extension_timeout` seconds (600; 0 is none; more when an MCP server's own `timeout` is longer); then, or on Stop, it is cancelled, and the host killed if it goes on. |
+| Start | At the first call, when the tools are known from an earlier start: `AURORA_HOME/cache/extension-tools/`, by file, size and time (R723). A file that mentions `register`, a warning, or an MCP server means at every start. Other code that runs at import may not run. |
+| Memory and CPU | No limit, except 16 MiB for an answer. |
+| A crash | The call is an error, the next call starts a new host. |
+| Aurora killed | The host and what it started end within 10 s, unless an extension holds Python's interpreter lock. |
+
+An MCP server is a separate process with a filtered environment: only the variables it
+names, and never a loader variable. Its tools always ask; a hang, a flood or
+bad messages cost that server only. `sandbox: true` boxes it.
+Tests: `tests/test_rust_ext_boundary_r714.py`, `tests/test_rust_ext_sandbox_r721.py`, `tests/test_mcp.py`.
 
 ## Bundled extensions
 
-Aurora ships four extensions in `aurora/extensions_bundled/`: the MCP client,
-web search and fetch, price refresh, and the lint checker.
+Aurora ships five extensions in `aurora/extensions_bundled/`: the MCP client,
+web search and fetch, past chats, price refresh, and the lint checker.
 
 ### MCP client
 
@@ -127,6 +168,11 @@ mcp_servers:
   Aurora. The problem is added to `engine.extension_warnings` (starting with
   `mcp: ...`) and the other servers still load.
 - Aurora stops the server processes when it exits.
+- A server that times out or exits is restarted once per session, by the next
+  call to one of its tools. The failed call is not repeated. (R607)
+- `sandbox: true` on a server runs it inside the command sandbox (see
+  SECURITY.md): the workspace is writable, secrets are hidden. Where no sandbox
+  works, that server is not started. (R608)
 
 #### Every MCP tool call asks first
 
@@ -177,6 +223,20 @@ These tools use `register(engine)` instead of a static `SPEC`/`RUNNERS`,
 because they follow `runtime.web_search`. With it off they add nothing, so
 the model never sees a tool it isn't allowed to use. A static extension
 always loads, which would make `web_search: false` do nothing.
+
+### Past chats
+
+`session_search(query)` and `session_read(id)`, in
+`aurora/extensions_bundled/recall_extension.py`, let the model look up what was
+said in earlier chats. Read-only, no approval. Only your messages and the
+replies are searched: never tool output, thinking, notes, bash-mode output, the
+open chat, chats deleted on the web page, or what `/clear` dropped. Secrets are
+masked. What the model reads becomes part of the current chat, so a later switch
+to a remote model sends it there.
+
+`runtime.session_recall`: `local` (default) answers only while the model runs on
+this machine or the local network, `all` with any model, `off` removes the tools.
+A standalone `aurora-rs` run has no live session to check and refuses.
 
 ### Lint checker
 

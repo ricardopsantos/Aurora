@@ -23,7 +23,7 @@ def test_r436_reply_actions_row(browser, app, w, h, mobile, tmp_path):
     ctx, page, errors = _open(browser, app, w, h, mobile)
     page.wait_for_selector("#log .acts .btn.act")
     labels = page.locator("#log .acts .btn").evaluate_all("bs => bs.map(b => b.getAttribute('aria-label'))")
-    assert labels[:2] == ["Ask again for a new reply to your last message", "Change your last message and send it again"]
+    assert labels[:3] == ["Copy this reply to the clipboard", "Ask again for a new reply to your last message", "Change your last message and send it again"]
     if page.evaluate("'speechSynthesis' in window"):
         assert page.locator("#log .acts .speak").count() == 1 and page.locator("#log > .speak").count() == 0
     assert page.locator("#log .acts svg").count() == page.locator("#log .acts .btn").count()

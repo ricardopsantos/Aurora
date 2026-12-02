@@ -6,11 +6,13 @@ crates/
   aurora-storage    AURORA_HOME, config, sessions, keys, approval rules
   aurora-providers  model APIs (OpenAI-compatible first)
   aurora-tools      built-in tools
-  aurora-cli        the aurora-rs binary (headless now; the TUI later)
+  aurora-cli        the aurora-rs binary: headless `-t`, and `--core` for Python's front ends
 ```
 
-Dependencies point one way: `cli` uses everything, and `storage`, `providers`
-and `tools` use only `core`. `core` uses no other crate of the workspace.
+Dependencies point one way: `cli` uses everything; `storage` and `providers`
+use only `core`; `tools` uses `core` and `storage` (paths, config, and Python-compatible
+`fnmatch`, `shlex` and `~` expansion from `pathlike`). `core` uses no other
+crate of the workspace.
 
 ## Contracts (`aurora-core`)
 

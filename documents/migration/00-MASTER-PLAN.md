@@ -1,5 +1,8 @@
 # Aurora 2.0: master plan
 
+> **Done.** The plan as written in 2026-11; the rules and phases describe the migration,
+> not today's code. Since R700 (3.0) the Rust core is the only loop. Next: `08-PLAN-3.1.md`.
+
 Aurora 2.0 is the same agent with a Rust core: one fast binary, a smaller
 attack surface, and a core other front ends can drive. The Python app keeps
 working, unchanged, the whole time. Nothing is switched over until the Rust
@@ -30,6 +33,14 @@ version passes the same checks.
 | 5 | Remaining tools: grep, find_files (R489), apply_patch (R490), wait_until (R491); web, MCP and user extensions through the aurora-ext/1 host client (R495) | done |
 | 6 | Front ends: Python's front ends drive the Rust loop over aurora-core/1: TUI, REPL, headless (R499) and the web page (R500). Native Rust front ends are not needed for the switch-over: Python keeps the screen, Rust the agent | done (Python front ends on the Rust loop) |
 | 7 | Switch-over: the Rust loop is the default behind Python's front ends (R508); `runtime.core: python` keeps the Python loop for a release; the suite and the nightly run on both | done (R508) |
+| 8 | Prebuilt cores: each version tag gets `aurora-rs` for Linux (x86_64, aarch64) and macOS (arm64, x86_64) on its GitHub release (`.github/workflows/aurora-rs-binaries.yml`); `install.sh` takes it when there is no Rust toolchain or the build fails (R602) | in place; the first tagged release with binaries is next |
+| 9 | Retire the Python loop: `agent.py`, the Python providers' turn code, and the loop-only parts of `tools.py`, `approve.py`, `sandbox.py`, `compact.py`, `secrets.py` and `mcp.py` (about 7,000 lines) go; the front ends stay in Python; the suite runs once | done (R700) |
+
+## Retiring the Python loop (phase 9)
+
+Done with R700 at the owner's word, without waiting for a published release and 14 nights (conditions 1 to 3 of the
+earlier plan): a machine with no Rust toolchain needs the prebuilt core of a release. The loop itself went; the Python
+tool, approval, sandbox, compaction and secret code stayed where the front ends still used it, until R704 to R710 (`08-PLAN-3.1.md`) removed the copies.
 
 ## Decisions so far
 
@@ -45,7 +56,7 @@ version passes the same checks.
 ## Open review notes (2026-11-25)
 
 - **N1 macOS parity** (done 2026-11-26, macOS 27.2.1): port `sandbox-exec`, and run the workspace and compat suite on macOS during phase 4, not at the end.
-- **N2 real providers** (done, R502: opt-in, local models only; set AURORA_LIVE_URL to run): opt-in live tests against OpenRouter, Ollama and llama.cpp (streaming, retries, cancel, fragmented tool calls).
+- **N2 real providers** (done, R502: opt-in, local models only; set AURORA_LIVE=1 and AURORA_LIVE_URL to run): opt-in live tests against OpenRouter, Ollama and llama.cpp (streaming, retries, cancel, fragmented tool calls).
 - **N3 deliberate differences** (done, R498: `06-DELIBERATE-DIFFERENCES.md`): list every place the Rust policy differs from Python on purpose; undocumented differences must fail the differential tests.
 - **N4 coverage** (done, R496: Compat test column, enforced by `build_parity.py --check`): a Rust compatibility suite per requirement, shown in the parity table; test counts are not parity.
 - **N5 nightly** (done, R503: systemd user timer, 03:30): a nightly run of the same fixtures against Python and Rust.

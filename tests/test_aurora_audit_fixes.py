@@ -3,6 +3,7 @@
 import pytest
 
 from aurora import approve, keystore, tools
+from tests import rules as rules_rs
 from aurora.colors import visible
 
 
@@ -10,13 +11,13 @@ from aurora.colors import visible
 def test_then_never_auto_approved():
     rules = {"wait_until": ["curl -sf http://localhost:18181/health"]}
     args = {"command": "curl -sf http://localhost:18181/health", "then": "echo x > /tmp/x"}
-    assert not approve.is_allowed("wait_until", args, rules)
-    assert approve.is_allowed("wait_until", {"command": args["command"]}, rules)
+    assert not rules_rs.is_allowed("wait_until", args, rules)
+    assert rules_rs.is_allowed("wait_until", {"command": args["command"]}, rules)
 
 
 def test_then_checked_against_denylist():
     deny = {"run_command": ["rm"]}
-    assert approve.is_denied("wait_until", {"command": "true", "then": "rm -rf ~/x"}, deny)
+    assert rules_rs.is_denied("wait_until", {"command": "true", "then": "rm -rf ~/x"}, deny)
 
 
 # ── R298: tree -o / file -C are not SAFE ──────────────────────────────────
@@ -24,7 +25,7 @@ def test_then_checked_against_denylist():
                                  "file -C -m /tmp/x"])
 def test_write_flags_not_allowlisted(cmd):
     rules = {"run_command": ["tree", "file"]}
-    assert not approve.is_allowed("run_command", {"command": cmd}, rules)
+    assert not rules_rs.is_allowed("run_command", {"command": cmd}, rules)
 
 
 # ── R303: a rule doesn't follow the model into another directory ──────────
@@ -33,9 +34,9 @@ def test_foreign_cwd_prompts(tmp_path, monkeypatch):
     (tmp_path / "sub").mkdir()
     rules = {"run_command": ["rm -rf ./build"]}
     a = {"command": "rm -rf ./build"}
-    assert approve.is_allowed("run_command", a, rules)
-    assert approve.is_allowed("run_command", {**a, "cwd": str(tmp_path / "sub")}, rules)
-    assert not approve.is_allowed("run_command", {**a, "cwd": "/"}, rules)
+    assert rules_rs.is_allowed("run_command", a, rules)
+    assert rules_rs.is_allowed("run_command", {**a, "cwd": str(tmp_path / "sub")}, rules)
+    assert not rules_rs.is_allowed("run_command", {**a, "cwd": "/"}, rules)
 
 
 # ── R300: exfiltration through path/subdomain, no DNS before asking ───────
@@ -47,15 +48,6 @@ def test_path_and_subdomain_payloads_gated(monkeypatch):
     assert tools.url_needs_approval(
         "https://mzxw6ytboi2dsmrtgq3tmmzyhe3tomjrgmzdimzt.attacker.example/")
     assert not tools.url_needs_approval("https://docs.python.org/3/library/os.html")
-
-
-# ── R302: batched calls get the turn's cancel ─────────────────────────────
-def test_parallel_batch_passes_cancel(monkeypatch):
-    seen = []
-    monkeypatch.setattr(tools, "run_tool", lambda n, a, cancel=None: seen.append(cancel) or "")
-    c = lambda: True  # noqa: E731
-    tools.run_tools_parallel([(0, "read_file", {}), (1, "read_file", {})], cancel=c)
-    assert seen == [c, c]
 
 
 # ── R304: key store refuses empty / mismatched new passphrases ────────────

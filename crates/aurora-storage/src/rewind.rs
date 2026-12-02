@@ -78,6 +78,8 @@ pub struct Rewind {
     wt: PathBuf,
 }
 
+const STALE_LOCK_S: u64 = 600;
+
 fn now_s() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
@@ -97,12 +99,21 @@ impl Rewind {
     }
 
     fn git(&self, args: &[&str]) -> std::io::Result<Output> {
-        Command::new("git")
+        let mut cmd = Command::new("git");
+        // R657: started from a git hook or alias, GIT_INDEX_FILE and friends point at the user's own repository: the
+        // snapshot staged every file there. Global hooks, signing and line-ending conversion are not for this repo.
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(|k| k.starts_with("GIT_") && !k.starts_with("GIT_CONFIG")) {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.arg("--literal-pathspecs")
             .arg("--git-dir")
             .arg(self.gitdir())
             .arg("--work-tree")
             .arg(&self.wt)
-            .args(["-c", "user.name=aurora", "-c", "user.email=aurora@localhost", "-c", "commit.gpgsign=false"])
+            .args(["-c", "user.name=aurora", "-c", "user.email=aurora@localhost", "-c", "commit.gpgsign=false",
+                   "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
             .args(args)
             .current_dir(&self.wt)
             .stdin(std::process::Stdio::null())
@@ -119,7 +130,9 @@ impl Rewind {
         if gd.join("HEAD").exists() && !gd.join(CWD_MARK).exists() {
             let _ = fs::write(gd.join(CWD_MARK), self.wt.to_string_lossy().as_bytes());
         }
-        if !gd.join("HEAD").exists() {
+        // R709: a kill during the creation leaves parts of it; `init` adds only what is missing
+        let whole = [gd.join("HEAD"), gd.join("objects"), gd.join("refs"), gd.join("info").join("exclude")].iter().all(|p| p.exists());
+        if !whole {
             fs::create_dir_all(&gd)?;
             self.git(&["init", "--quiet"])?;
             fs::create_dir_all(gd.join("info"))?;
@@ -127,6 +140,21 @@ impl Rewind {
             fs::write(gd.join(CWD_MARK), self.wt.to_string_lossy().as_bytes())?;
         }
         Ok(())
+    }
+
+    /// R709: a killed git leaves its lock, and every later checkpoint then failed. A lock this old is nobody's.
+    fn drop_stale_locks(&self) {
+        let gd = self.gitdir();
+        let mut locks = vec![gd.join("index.lock"), gd.join("HEAD.lock")];
+        if let Ok(rd) = fs::read_dir(gd.join("refs").join("heads")) {
+            locks.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "lock")));
+        }
+        for lock in locks {
+            let age = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > STALE_LOCK_S) {
+                let _ = fs::remove_file(&lock);
+            }
+        }
     }
 
     fn exclude_large_files(&self) {
@@ -170,6 +198,7 @@ impl Rewind {
         self.ensure().ok()?;
         let short = {
             let _g = REPO_LOCK.lock().ok()?;
+            self.drop_stale_locks();
             self.exclude_large_files();
             self.git(&["add", "-A", "--ignore-errors"]).ok()?;
             let msg: String = label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_LABEL).collect();

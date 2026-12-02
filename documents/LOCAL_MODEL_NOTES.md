@@ -13,9 +13,11 @@ running a local llama.cpp or Ollama server.
   `thought for Ns`), even for models that don't produce reasoning. When there
   is reasoning, click the row (`▸ thought for Ns — click to read`) to open it
   in place, at any time later. This is TUI only. `/thinking` (or
-  `runtime.show_thinking: true`) shows reasoning live as it's generated, and
-  `/copy-last` includes it. Reasoning never goes into the history, `/copy` or
-  exports.
+  `runtime.show_thinking: true`) shows reasoning live as it's generated.
+  Reasoning is never sent back to the model. `/copy turn` and `/copy full`
+  include it, and so does the web page's "Everything" chat download (the
+  session log keeps each round's thinking for that); plain `/copy`,
+  `/copy all` and `/export` leave it out.
 - To turn off a Qwen model's thinking mode, add
   `extra_body: {chat_template_kwargs: {enable_thinking: false}}` to its model
   entry. Long silent thinking can feel like a hang.

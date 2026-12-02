@@ -1,5 +1,9 @@
 # Handoff: the macOS R508 check is done, back to the build host
 
+> **Historical record (2026-11-26).** This handoff is finished and kept as the evidence
+> `00-MASTER-PLAN.md` cites. The `aurora-2` branch has since merged into `main`;
+> the package-metadata warning in item 3 below is fixed (`license = "MIT"`).
+
 **Card:** claude-code `20261124-224007-create-aurora-2-0-convert-aurora-project`.
 **Written:** 2026-11-26 on the Mac, after running `HANDOFF-MACOS.md`.
 **Tested:** `547e422`. Since then only `4a065dd` (web page JS, the no-token banner) has landed; it touches no Rust or loop code.

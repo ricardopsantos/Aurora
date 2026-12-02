@@ -16,9 +16,11 @@ and anything else, lists included, replaces. Empty `providers`, `models`,
 `runtime` and `skills` sections become empty containers. `_path` and `_base_dir`
 are added.
 
-**Known difference:** PyYAML reads YAML 1.1, where `yes`, `no`, `on` and `off`
-are booleans. serde_yaml_ng reads YAML 1.2, where they are strings. Write
-`true` and `false`.
+PyYAML reads YAML 1.1, where unquoted `yes`, `no`, `on` and `off` are
+booleans. serde_yaml_ng reads YAML 1.2, so Rust turns those words, unquoted,
+back into booleans to match (R498); a quoted one stays a string. The one case
+left is a word written both quoted and unquoted in one file
+(`06-DELIBERATE-DIFFERENCES.md`, D5). Writing `true` and `false` avoids it.
 
 ## Session JSONL (`sessions/<id>.jsonl`)
 
@@ -34,6 +36,7 @@ starts.
 | `user` | `text`, `model` |
 | `assistant` | `text`, `model`, `input_tokens`, `output_tokens`, `billed_input`, `cached_input`, `reasoning_tokens`, `reasoning_chars`, `latency_s`, `degraded`, `extra_body_keys` |
 | `tool` | `name`, `args` (strings clipped to 4000), `output` (first 4000), `chars`, `status` (`ok`, `error`, `skipped`) |
+| `compact`, `thinking`, `clear`, `reset`, `model_switch`, `error`, … | written by the Python side; see `session.py` |
 | `approval` | `tool`, `decision` (R133c words), `detail` (optional) |
 
 ## Keys
@@ -53,4 +56,4 @@ separators and ASCII escapes. Both versions then send the same bytes.
 `allowlist.yaml` and `denylist.yaml` map a tool name to a list of rules (command
 prefixes for `run_command` and `wait_until`, path globs for the file tools,
 `scheme://host/*` origins for `web_fetch`, `*` for any other tool). Rust matches
-them exactly as `approve.py` does and writes the same rule text for "always".
+them exactly as `approve.py` did before R704 and writes the same rule text for "always".

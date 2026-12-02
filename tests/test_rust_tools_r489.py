@@ -1,11 +1,12 @@
-"""R489 (also R269: CRLF edits) — the Rust `grep` and `find_files` answer exactly as `aurora/tools.py`
+"""R489, R708 (also R269: CRLF edits) — the Rust `grep` and `find_files` answer exactly as `aurora/tools.py`
 does, on the same tree and the same arguments (Python is the oracle)."""
 
+from tests import pytools
 import json
 import os
 import subprocess
 
-from aurora import tools
+
 from tests.test_rust_compat_r482 import aurora_rs  # noqa: F401
 
 
@@ -67,7 +68,7 @@ def test_search_tools_match_python(aurora_rs, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     rs = _rs(aurora_rs, [{"tool": t, "args": a} for t, a in CALLS], tmp_path)
     for (tool, args), got in zip(CALLS, rs):
-        want = getattr(tools, tool)(**args)
+        want = getattr(pytools, tool)(**args)
         assert _norm(tool, got) == _norm(tool, want), (tool, args, want, got)
 
 
@@ -105,7 +106,7 @@ def test_patch_and_edit_match_python(aurora_rs, tmp_path, monkeypatch):
                 f.write_bytes(src.encode())
                 a = dict(args, path=f.name)
                 if side == "py":
-                    res = getattr(tools, tool)(**a)
+                    res = getattr(pytools, tool)(**a)
                 else:
                     res = _rs(aurora_rs, [{"tool": tool, "args": a}], tmp_path)[0]
                 outs[side] = (res.replace(f.name, "F"), f.read_bytes())
@@ -133,7 +134,7 @@ def test_wait_until_matches_python(aurora_rs, tmp_path, monkeypatch):
     norm = lambda s: re.sub(r"\d+\.\d+s\]", "Ns]", s)  # noqa: E731
     for args in WAITS:
         (tmp_path / "n").unlink(missing_ok=True)
-        py = tools.run_tool("wait_until", args)
+        py = pytools.run_tool("wait_until", args)
         (tmp_path / "n").unlink(missing_ok=True)
         rs = _rs(aurora_rs, [{"tool": "wait_until", "args": args}], tmp_path)[0]
         assert norm(rs) == norm(py), (args, py, rs)

@@ -3,7 +3,8 @@ selection, and transcript clipping. Pure functions, no I/O."""
 
 import pytest
 
-from aurora import compact, tokens
+from aurora import tokens
+from tests import pycompact as compact
 
 # ── _stringify / R222 (content=None) ───────────────────────────────────────
 

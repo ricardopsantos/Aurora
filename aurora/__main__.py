@@ -265,11 +265,13 @@ def main() -> None:
     debug = "--debug" in argv
     argv = [a for a in argv if a not in ("--continue", "--classic", "--debug",
                                          "--yes", "--json", "--web")]
-    config = argv[0] if argv else _default_config()
+    try:
+        config = argv[0] if argv else _default_config()
+    except SystemExit as e:   # R604: no config is a config error, so -t exits 2, not 1
+        die(str(e.code))
     if not Path(config).is_file():
         die(f"not a config file: {config}\n"
-                 "usage: aurora [--continue] [--resume ID] [--classic] [--debug] [--man] [config.yaml]\n"
-                 "       aurora key set [ENV_VAR]")
+                 "usage: aurora [options] [config.yaml]   (aurora --help lists them)")
 
     from .engine import Engine
     from .paths import AuroraHomeError

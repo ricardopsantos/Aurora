@@ -17,9 +17,10 @@ import hashlib
 import json
 from pathlib import Path
 
-import httpx
-
+from .lazyimport import Lazy
 from .paths import aurora_home, write_text_atomic
+
+httpx = Lazy("httpx")      # R724
 
 _PROJECT_REL = Path(".aurora") / "bootstrap.md"
 

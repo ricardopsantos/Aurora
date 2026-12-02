@@ -110,7 +110,7 @@ fn kill_group(pid: Option<u32>) {
 /// The process for one model command: bash (else sh), secrets stripped from its environment, inside the box when a
 /// policy is given (R475). Callers add stdio and process-group setup.
 pub fn build(command: &str, workdir: Option<&str>, sandbox: Option<&Policy>) -> std::io::Result<Command> {
-    let vars = std::env::vars().filter(|(k, _)| !is_secret_env(k));
+    let vars = crate::env_vars().filter(|(k, _)| !is_secret_env(k));
     let mut cmd = match sandbox {
         Some(p) => {
             let ws = std::env::current_dir()?;
@@ -313,7 +313,9 @@ impl Tool for WaitUntil {
     }
     fn preview(&self, args: &Args) -> String {
         let then = arg_str(args, "then");
-        let mut s = format!("wait until: $ {}", arg_str(args, "command"));
+        let cwd = arg_str(args, "cwd");
+        let at = if cwd.is_empty() { String::new() } else { format!("(in {cwd})\n") };
+        let mut s = format!("{at}wait until: $ {}", arg_str(args, "command"));
         if !then.is_empty() {
             s.push_str(&format!("\nthen: $ {then}"));
         }
@@ -387,6 +389,7 @@ mod tests {
         assert!(out.starts_with(&"x".repeat(11)));
         assert!(out.contains("[... 79 chars omitted"));
         assert!(out.ends_with(&format!("\n{}", "x".repeat(10))));
+        // R566: exactly `limit` characters kept, an odd limit and limit 1 too
         assert_eq!(squeeze("abcdef", 1), "a\n[... 5 chars omitted from the middle ...]\n");
         assert_eq!(squeeze("abc", 3), "abc");
     }

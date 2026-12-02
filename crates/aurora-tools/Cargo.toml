@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 aurora-core.workspace = true
 aurora-storage.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 async-trait.workspace = true
 libc.workspace = true

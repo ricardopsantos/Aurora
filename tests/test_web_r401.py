@@ -99,10 +99,9 @@ def test_r401_queued_message_keeps_its_notes(app):
     assert seen == ["one", "[Note: Q]\nctx\n[End of note]\n\ntwo"]
 
 
-def test_r401_page_has_send_button_hash_picker_and_note_chips():
+def test_r401_page_has_hash_picker_and_note_chips():
     d = pathlib.Path(web_server.__file__).parent
     v2, js = (d / "index_v2.html").read_text(), (d / "app.js").read_text()
-    assert 'id="note-send"' in v2 and "Send to chat as context" in v2
-    assert "note_ids: noteChips.map(n => n.id)" in js and "note_ids: item.note_ids || []" in js
+    assert 'id="note-send"' not in v2                                       # R634: the switch replaces it
+    assert "note_ids: item.note_ids || []" in js                            # a message an older page left in the outbox
     assert "#npick" in js and "/(^|\\s)#([^\\s#]{0,40})$/" in js
-    assert "at most ' + NOTE_MAX + ' notes per message'" in js

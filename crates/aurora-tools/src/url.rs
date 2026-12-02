@@ -58,6 +58,20 @@ fn v6_global(a: Ipv6Addr) -> bool {
     }
     let s = a.segments();
     let n = u128::from(a);
+    // R662: an address that carries an IPv4 one (6to4, NAT64, IPv4-compatible) is only as public as that one
+    if n >> 80 == 0x0064_ff9b_0001 {
+        return false;
+    }
+    let inner = if s[0] == 0x2002 {
+        Some((n >> 80) as u32)
+    } else if n > 1 && (n >> 32 == 0 || n >> 32 == 0x0064_ff9b_u128 << 64) {
+        Some(n as u32)
+    } else {
+        None
+    };
+    if inner.is_some_and(|v| !v4_global(Ipv4Addr::from(v))) {
+        return false;
+    }
     let inn = |net: u128, bits: u32| (n >> (128 - bits)) == (net >> (128 - bits));
     let private = a.is_loopback()
         || a.is_unspecified()
@@ -165,6 +179,7 @@ pub fn url_needs_approval(url: &str) -> bool {
 mod tests {
     use super::*;
 
+    // R565
     #[test]
     fn trailing_dot_names_are_still_private() {
         for h in ["localhost.", "nas.local.", "box.example.ts.net.", "127.0.0.1.", "[::1]"] {
@@ -172,6 +187,17 @@ mod tests {
         }
         assert!(!private_host("example.com."));
         assert!(url_needs_approval("http://localhost./admin"));
+    }
+
+    // R662
+    #[test]
+    fn an_ipv4_address_inside_ipv6_counts() {
+        for h in ["64:ff9b::7f00:1", "64:ff9b::10.0.0.1", "64:ff9b:1::808:808", "2002:a00:1::", "2002:7f00:1::1", "::10.0.0.1"] {
+            assert!(private_host(h), "{h}");
+        }
+        for h in ["64:ff9b::808:808", "2002:808:808::1", "2606:4700:4700::1111"] {
+            assert!(!private_host(h), "{h}");
+        }
     }
 
     #[test]

@@ -82,8 +82,9 @@ def test_keyboard_up_360x330(browser, app):
     for sel in ("#go", "#sb-toggle"):
         assert _on_screen(page, sel) is True, sel
     page.click("#cmd-btn")
-    page.wait_for_timeout(100)
-    assert page.evaluate("""() => { const m = document.getElementById('cmd-menu').getBoundingClientRect();
+    page.wait_for_selector("#more[open]")
+    page.wait_for_timeout(300)
+    assert page.evaluate("""() => { const m = document.getElementById('more').getBoundingClientRect();
         return m.top >= 0 && m.bottom <= innerHeight + 0.5; }"""), "Commands menu off-screen with the keyboard up (U3)"
     page.keyboard.press("Escape")
     gate = _busy(app)

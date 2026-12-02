@@ -3,6 +3,7 @@
 import pytest
 
 from aurora import secrets
+from tests import pysecrets
 
 _AWS1 = "AKIA" + "A1B2C3D4E5F6G7H8"     # 16 chars after the AKIA/ASIA prefix
 _AWS2 = "AKIA" + "Z9Y8X7W6V5U4T3S2"
@@ -333,8 +334,8 @@ def test_scan_finds_bearer_token():
 
 
 @pytest.mark.parametrize("name,pattern,guard", [
-    (name, pat, secrets._LITERAL_GUARD[name])
-    for name, pat in secrets.PATTERNS
+    (name, pat, pysecrets._LITERAL_GUARD[name])
+    for name, pat in pysecrets.PATTERNS
 ])
 def test_literal_guard_is_a_true_superset_of_its_pattern(name, pattern, guard):
     """R96g: the correctness invariant a guard must never violate — every
@@ -355,6 +356,11 @@ def test_literal_guard_is_a_true_superset_of_its_pattern(name, pattern, guard):
         "Bearer token": ["Bearer " + "a" * 20],
         "Private key block": ["-----BEGIN RSA PRIVATE KEY-----\nx\n"
                               "-----END RSA PRIVATE KEY-----"],
+        "URL credential": ["postgres://u:pw@h", "https://me:tok@git.example"],   # R588
+        "Anthropic key": ["sk-ant-" + "a" * 24],                                  # R598
+        "GitHub fine-grained token": ["github_pat_" + "a" * 30],
+        "Google API key": ["AIza" + "b" * 35],
+        "JWT": ["eyJ" + "a" * 10 + ".eyJ" + "b" * 10 + "." + "c" * 10],
     }[name]
     for s in samples:
         assert pattern.search(s), f"fixture {s!r} doesn't even match its own pattern"
@@ -384,12 +390,12 @@ def test_the_literal_guard_skips_patterns_that_cannot_match(monkeypatch):
             ran.append(self._name)
             return self._pat.finditer(text)
 
-    monkeypatch.setattr(secrets, "PATTERNS",
-                        [(n, _Counting(n, p)) for n, p in secrets.PATTERNS])
+    monkeypatch.setattr(pysecrets, "PATTERNS",
+                        [(n, _Counting(n, p)) for n, p in pysecrets.PATTERNS])
 
     code = open(secrets.__file__.replace("secrets.py", "tui.py")).read()
     blob = (code * (60_000 // len(code) + 1))[:60_000]
-    secrets.scan(blob)
+    pysecrets.scan(blob)
 
     # The invariant, stated exactly: a pattern runs only if it is guard-exempt
     # or one of its literals really is in the text. Note this is a SUPERSET
@@ -397,15 +403,15 @@ def test_the_literal_guard_skips_patterns_that_cannot_match(monkeypatch):
     # so the Stripe guard `_live_` legitimately fires and that regex runs and
     # finds nothing. That is the guard working as designed, not leaking.
     for name in set(ran):
-        guard = secrets._LITERAL_GUARD.get(name)
+        guard = pysecrets._LITERAL_GUARD.get(name)
         assert guard is None or any(lit in blob for lit in guard), \
             f"{name} ran although none of its literals appear"
-    assert len(set(ran)) < len(secrets.PATTERNS), "no pattern was skipped at all"
+    assert len(set(ran)) < len(pysecrets.PATTERNS), "no pattern was skipped at all"
 
     # and a literal that IS present must still be scanned, or the guard is
     # not filtering but simply breaking detection
     ran.clear()
-    secrets.scan(blob + " AKIAIOSFODNN7EXAMPLE ")
+    pysecrets.scan(blob + " AKIAIOSFODNN7EXAMPLE ")
     assert "AWS access key" in ran
 
 
@@ -434,15 +440,15 @@ def test_date_guard_rejects_an_impossible_month_and_day():
     eight digits", so a numerically-prefixed token was written off as a
     timestamp and never reached the entropy pass — a silent false negative,
     the one direction that matters in a secret detector."""
-    assert secrets._is_date_or_timestamp("99999999aB3xY7qLmZ2pQ8") is False
-    assert secrets._is_date_or_timestamp("20261332aB3xY7qLmZ2pQ8") is False
-    assert secrets._is_date_or_timestamp("12345678abcdEFGHijkl9") is False
+    assert pysecrets._is_date_or_timestamp("99999999aB3xY7qLmZ2pQ8") is False
+    assert pysecrets._is_date_or_timestamp("20261332aB3xY7qLmZ2pQ8") is False
+    assert pysecrets._is_date_or_timestamp("12345678abcdEFGHijkl9") is False
 
 
 def test_date_guard_still_accepts_real_dated_filenames():
     for token in ("20260710_211200_notes", "2026-07-10_report_v2",
                   "2026_07_10_dump", "19991231_archive"):
-        assert secrets._is_date_or_timestamp(token) is True, token
+        assert pysecrets._is_date_or_timestamp(token) is True, token
 
 
 def test_a_token_with_a_non_date_numeric_prefix_is_scanned():

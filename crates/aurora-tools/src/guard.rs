@@ -72,14 +72,15 @@ pub fn secret_reason(p: &Path) -> &'static str {
     if proc_environ(&s) {
         return "a process environment holds secrets";
     }
-    if p.components().any(|c| matches!(c, Component::Normal(n) if SECRET_DIRS.iter().any(|d| n == *d))) {
+    // R664: a macOS disk opens `.SSH` and `.Netrc` as `.ssh` and `.netrc`: names are compared without case
+    if p.components().any(|c| matches!(c, Component::Normal(n) if SECRET_DIRS.iter().any(|d| n.eq_ignore_ascii_case(d)))) {
         return "key/credential folder";
     }
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    if SECRET_ETC.contains(&s.as_ref()) || SECRET_NAMES.contains(&name.as_str()) || s.starts_with("/etc/sudoers.d/") {
+    let (low, lower) = (s.to_lowercase(), name.to_lowercase());
+    if SECRET_ETC.contains(&low.as_str()) || SECRET_NAMES.contains(&lower.as_str()) || low.starts_with("/etc/sudoers.d/") {
         return "credential file";
     }
-    let lower = name.to_lowercase();
     if SECRET_SUFFIXES.iter().any(|x| lower.ends_with(x)) {
         return "token/key file";
     }
@@ -88,7 +89,8 @@ pub fn secret_reason(p: &Path) -> &'static str {
 
 fn policy_reason(p: &Path, home: &Path) -> &'static str {
     let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    match p.strip_prefix(&home) {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase()); // R664
+    match lower(p).strip_prefix(lower(&home)) {
         Ok(rel) if rel.components().next().map(|c| c.as_os_str() == "workspace").unwrap_or(false) => "",
         Ok(_) => "Aurora's own settings, policy and code files are not editable by the agent",
         Err(_) => "",
@@ -127,10 +129,15 @@ pub fn grep_excludes() -> Vec<String> {
     let mut names: Vec<&str> = SECRET_NAMES.iter().copied().chain(["environment", "shadow"]).collect();
     names.sort();
     dirs.iter()
-        .map(|d| format!("--exclude-dir={d}"))
-        .chain(names.iter().map(|n| format!("--exclude={n}")))
-        .chain(SECRET_SUFFIXES.iter().map(|s| format!("--exclude=*{s}")))
+        .map(|d| format!("--exclude-dir={}", any_case(d)))
+        .chain(names.iter().map(|n| format!("--exclude={}", any_case(n))))
+        .chain(SECRET_SUFFIXES.iter().map(|s| format!("--exclude=*{}", any_case(s))))
         .collect()
+}
+
+/// R664: a glob matching `name` in any case.
+fn any_case(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphabetic() { format!("[{c}{}]", c.to_ascii_uppercase()) } else { c.to_string() }).collect()
 }
 
 struct Guarded {
@@ -169,6 +176,15 @@ pub fn guarded(tools: ToolBox, home: PathBuf) -> ToolBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // R664
+    #[test]
+    fn secret_names_in_any_case() {
+        for p in ["/home/u/.SSH/id_rsa", "/home/u/.Netrc", "/etc/Shadow", "/home/u/.Aws/credentials", "/x/KEYS.ENC", "/x/A.PEM"] {
+            assert_ne!(secret_reason(Path::new(p)), "", "{p}");
+        }
+        assert!(any_case(".ssh") == ".[sS][sS][hH]");
+    }
 
     #[test]
     fn proc_environ_shapes() {

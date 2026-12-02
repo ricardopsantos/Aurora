@@ -1,4 +1,4 @@
-"""R484 — the Rust secret scanner finds, redacts and summarises exactly what
+"""R484, R707 — the Rust secret scanner finds, redacts and summarises exactly what
 `aurora/secrets.py` does, over this repository's own files, hand-written
 cases and seeded random tokens. Skipped when cargo is not installed."""
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from aurora import secrets
+from tests import pysecrets as secrets      # the scanner Python had, kept as the reference
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO = Path.home() / ".cargo" / "bin" / "cargo"
@@ -81,3 +81,26 @@ def test_scanner_matches_python(oracle, name, texts):
     assert not bad, f"{name}: {len(bad)} of {len(texts)} differ; first: {bad[0][1][:300]!r}\npython: {_python(bad[0][1])}\nrust:   {got[bad[0][0]]}"
     if name != "repository files":
         assert any(g["matches"] for g in got), "the corpus found nothing, so the comparison proves nothing"
+
+
+def test_positions_are_characters_r707(oracle):
+    from aurora import secrets as live
+    for t in HAND + _random_texts() + ["\ud800 é✓ ghp_" + "a" * 36 + " 😀 AKIAABCDEFGHIJKLMNOP"]:
+        assert [(m.kind, m.start, m.end, m.text) for m in live.scan(t)] == [(m.kind, m.start, m.end, m.text) for m in secrets.scan(t)], t
+
+
+def test_unscanned_is_unsent_r707(tmp_path, monkeypatch):
+    from tests.test_core import _FEQuiet, _mk_engine
+    e = _mk_engine(tmp_path, monkeypatch)
+    e.redact_secrets = True
+    said = []
+    fe = _FEQuiet()
+    fe.notify = said.append
+    old = tmp_path / "old"
+    old.write_text("#!/bin/sh\nexit 2\n")
+    old.chmod(0o755)
+    for exe in (tmp_path / "nope", old):
+        monkeypatch.setenv("AURORA_RS", str(exe))
+        e.send("hello", fe)
+        assert e.messages == [] and "not sent" in said[-1]
+        assert "could not be checked" in e.quick_ask("hello", lambda t: None)

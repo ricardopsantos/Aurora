@@ -110,6 +110,16 @@ def _latest_mtime(session_id: str) -> float:
     return max((p.stat().st_mtime for p in parts), default=0.0)
 
 
+def _torn(path) -> bool:
+    """R715: does the file end in the middle of a line (a writer killed halfway)? The next record must not join it."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(-1, 2)
+            return f.read(1) != b"\n"
+    except OSError:
+        return False
+
+
 class Session:
     def __init__(self, session_id: str | None = None):
         self.id = session_id or uuid.uuid4().hex[:12]
@@ -173,16 +183,18 @@ class Session:
         line = json.dumps(rec, ensure_ascii=False,
                           separators=(", ", ": ")) + "\n"
         target = self._write_target()
-        with open(target, "a", encoding="utf-8") as f:
+        # R657: a lone surrogate (half an emoji in a streamed reply, an undecodable
+        # file name) raised here: the record was lost and the turn died
+        with open(target, "a", encoding="utf-8", errors="replace") as f:
             if fcntl is not None:
                 fcntl.flock(f, fcntl.LOCK_EX)
                 try:
-                    f.write(line)
+                    f.write("\n" + line if _torn(target) else line)
                     f.flush()
                 finally:
                     fcntl.flock(f, fcntl.LOCK_UN)
             else:
-                f.write(line)
+                f.write("\n" + line if _torn(target) else line)
 
     def iter_records(self, events: "set[str] | None" = None):
         """Stream the log line by line, across every rotated PART in order —
@@ -229,6 +241,8 @@ def latest_session_id() -> str | None:
 
 
 _PROMPTS: dict[str, tuple[float, int]] = {}
+# R634: the notes and files the web page puts in front of a message are not its words
+_BLOCKS = re.compile(r"\A(?:\[(?:Note|File): [^\]\n]*\]\n.*?\n\[End of (?:note|file)\]\n\n)+", re.S)
 _FIRST: dict[str, tuple[float, str]] = {}            # R392 (P4): first real prompt per session, keyed by mtime
 _SEARCH: dict[tuple[str, float, str], tuple] = {}     # R392 (P5): (sid, mtime, needle) -> hit or ()
 _SEARCH_MAX = 20000
@@ -242,9 +256,31 @@ def count_prompts(session_id: str) -> int:
     hit = _PROMPTS.get(session_id)
     if hit and hit[0] == mt:
         return hit[1]
-    n = sum(1 for r in Session(session_id).iter_records(events={"user"}) if not r.get("bootstrap"))
+    asked: list[bool] = []
+    for r in Session(session_id).iter_records(events={"user", "web_retry"}):
+        if r.get("event") == "user":
+            asked.append(not r.get("bootstrap"))
+        elif asked:                            # R690: a retried or edited prompt is counted once
+            asked.pop()
+    n = sum(asked)
     _PROMPTS[session_id] = (mt, n)
     return n
+
+
+def first_message(sid: str, mt: float | None = None) -> str:
+    """The first thing the user asked in a session (its name in lists), cached until the log changes."""
+    mt = _latest_mtime(sid) if mt is None else mt
+    hit = _FIRST.get(sid)
+    if hit and hit[0] == mt:
+        return hit[1]
+    first = ""
+    # skip the bootstrap boilerplate turn — preview the real first task
+    for r in Session(sid).iter_records(events={"user"}):
+        if not r.get("bootstrap"):
+            first = _BLOCKS.sub("", r.get("text", "") or "")[:60]
+            break
+    _FIRST[sid] = (mt, first)
+    return first
 
 
 def list_sessions(limit: int = 20) -> list[tuple[str, str, str]]:
@@ -254,17 +290,7 @@ def list_sessions(limit: int = 20) -> list[tuple[str, str, str]]:
     ids = sorted(mts, key=mts.get, reverse=True)[:limit]
     for sid in ids:
         mt = mts[sid]
-        hit = _FIRST.get(sid)
-        if hit and hit[0] == mt:
-            first = hit[1]
-        else:
-            first = ""
-            # skip the bootstrap boilerplate turn — preview the real first task
-            for r in Session(sid).iter_records(events={"user"}):
-                if not r.get("bootstrap"):
-                    first = (r.get("text", "") or "")[:60]
-                    break
-            _FIRST[sid] = (mt, first)
+        first = first_message(sid, mt)
         mtime = datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M")
         out.append((sid, mtime, first))
     return out
@@ -350,7 +376,8 @@ def search_sessions(query: str, limit: int = 20, counts: bool = False) -> list[t
     each session are read, newest part first. R418 (I1): `counts=True` adds
     (hits, capped): the records that matched, and whether the cap cut the scan."""
     needle = query.lower()
-    plain = needle.isascii() and not any(c in needle for c in '\\"') and needle.isprintable()
+    terms = search_terms(query)
+    plain = all(t.isascii() and not any(c in t for c in '\\"') and t.isprintable() for t in terms)
     out: list[tuple] = []
     mts = _session_mtimes()
     ids = sorted(mts, key=mts.get, reverse=True)
@@ -365,13 +392,23 @@ def search_sessions(query: str, limit: int = 20, counts: bool = False) -> list[t
             if len(_SEARCH) > _SEARCH_MAX:     # R416 (P3): drop the oldest half, not the whole cache
                 for k in list(_SEARCH)[:len(_SEARCH) // 2]:
                     del _SEARCH[k]
-            hit = _SEARCH[key] = _scan(sid, needle, plain)
+            hit = _SEARCH[key] = _scan(sid, terms, plain)
         if hit:
             out.append((sid, mtime) + (hit if counts else hit[:2]))
     return out
 
 
-def _scan(sid: str, needle: str, plain: bool) -> tuple:
+def search_terms(query: str) -> list[str]:
+    """R597: what a record must contain, lower-cased: every word of the query, in any order and place, or the
+    exact phrase when the query is in double quotes. It was always the exact phrase, so `/search docker timeout`
+    missed "timeout talking to docker"."""
+    q = query.strip().lower()
+    if len(q) >= 2 and q[0] == q[-1] == '"' and q[1:-1].strip():
+        return [q[1:-1]]
+    return q.split() or [q]
+
+
+def _scan(sid: str, terms: list[str], plain: bool) -> tuple:
     """(event, snippet, hits, capped) of one session, or () when nothing matches."""
     first, hits, capped = None, 0, False
     budget = SEARCH_SCAN_BYTES
@@ -385,7 +422,8 @@ def _scan(sid: str, needle: str, plain: bool) -> tuple:
                 if budget < 0:
                     capped = True
                     break
-                if plain and needle not in line.lower():   # cheap test before parsing the record
+                low = line.lower()
+                if plain and not all(t in low for t in terms):   # cheap test before parsing the record
                     continue
                 try:
                     r = json.loads(line)
@@ -394,13 +432,18 @@ def _scan(sid: str, needle: str, plain: bool) -> tuple:
                 if r.get("event") == "thinking":   # R421: never shown in the chat, so a hit there finds nothing visible
                     continue
                 field = r.get("text") if "text" in r else r.get("output")
-                if not isinstance(field, str) or needle not in field.lower():
+                if not isinstance(field, str):
+                    continue
+                flow = field.lower()
+                if not all(t in flow for t in terms):
                     continue
                 hits += 1
                 if first is None:
-                    idx = field.lower().index(needle)
+                    idx = min(flow.index(t) for t in terms)
                     start = max(0, idx - 40)
-                    first = (r.get("event", "?"), field[start:start + 120].replace("\n", " ").strip())
+                    cut = field.find(" ", start, idx) if start else -1   # R677: begin at a word, and say text was left out
+                    start = cut + 1 if cut >= 0 else start
+                    first = (r.get("event", "?"), ("…" if start else "") + field[start:start + 120].replace("\n", " ").strip())
     return (first + (hits, capped)) if first else ()
 
 
@@ -428,6 +471,15 @@ def resolve_session_id(prefix: str) -> str:
         + ", ".join(matches))
 
 
+def fence(body: str) -> str:
+    """R589: `body` in a Markdown code fence longer than any backtick run inside it. A fixed ``` closed early on
+    any output that held one (a README, a diff of a .md file, a reply quoted back), and the rest of the export
+    rendered as broken Markdown."""
+    longest = max((len(m) for m in re.findall(r"`{3,}", body)), default=2)
+    f = "`" * (longest + 1)
+    return f"{f}\n{body}\n{f}"
+
+
 def format_tool_call(name: str, args) -> str:
     """One tool call as copyable text: a shell command is shown as the
     command itself, any other tool as its JSON arguments. `args` may be the
@@ -436,14 +488,14 @@ def format_tool_call(name: str, args) -> str:
         try:
             args = json.loads(args or "{}")
         except ValueError:
-            return f"→ {name}\n```\n{args}\n```"
+            return f"→ {name}\n{fence(args)}"
     if isinstance(args, dict) and isinstance(args.get("command"), str):
         body = args["command"]
     elif args:
         body = json.dumps(args, ensure_ascii=False, indent=2)
     else:
         return f"→ {name}"
-    return f"→ {name}\n```\n{body}\n```"
+    return f"→ {name}\n{fence(body)}"
 
 
 def export_markdown(session_id: str, max_chars: int | None = None) -> str:
@@ -454,11 +506,18 @@ def export_markdown(session_id: str, max_chars: int | None = None) -> str:
     s = Session(session_id)
     lines = [f"# Aurora session {session_id}\n"]
     size = len(lines[0])
+    asked: list[tuple[int, int]] = []          # R690: where each prompt starts, so a retry can take it back
     for r in s.iter_records():
         if max_chars is not None and size > max_chars:
             break
         ev = r.get("event")
+        if ev == "web_retry":                  # R690: the replaced prompt and what followed it are not shown
+            if asked:
+                k, size = asked.pop()
+                del lines[k:]
+            continue
         if ev == "user":
+            asked.append((len(lines), size))
             lines.append(f"## User\n\n{r.get('text', '')}\n")
         elif ev == "assistant":
             lines.append(f"## Assistant ({r.get('model', '?')})\n\n{r.get('text', '')}\n")
@@ -469,7 +528,7 @@ def export_markdown(session_id: str, max_chars: int | None = None) -> str:
             if lost > 0:
                 out += f"\n[… {lost} more chars not stored in the session log]"
             call = format_tool_call(r.get("name"), r.get("args"))
-            lines.append(f"{call}\n\n```\n{out}\n```\n")
+            lines.append(f"{call}\n\n{fence(out)}\n")
         else:
             continue
         size += len(lines[-1]) + 1

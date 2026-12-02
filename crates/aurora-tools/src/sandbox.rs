@@ -240,9 +240,14 @@ pub fn check(p: &Policy) -> Result<(), String> {
     let probe = format!("sh -c {} probe {} {}", aurora_storage::pathlike::shlex_quote(PROBE), aurora_storage::pathlike::shlex_quote(&s(ws.path())),
         aurora_storage::pathlike::shlex_quote(&s(hid.path())));
     let a = argv(&q, &probe, ws.path(), "/bin/sh", None);
-    let out = Command::new(&a[0]).args(&a[1..]).env_clear().envs(env(std::env::vars())).current_dir(ws.path())
+    let out = Command::new(&a[0]).args(&a[1..]).env_clear().envs(env(crate::env_vars())).current_dir(ws.path())
         .stdin(std::process::Stdio::null()).output()
         .map_err(|e| format!("{tool} trial run failed: {e}"))?;
+    for d in [ws.path(), hid.path()] {      // R636: bwrap made their mount points in the box's own /tmp
+        if let Some(n) = d.file_name() {
+            let _ = std::fs::remove_dir(p.tmp_dir().join(n));
+        }
+    }
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let text = text.trim();
     if out.status.success() && text.ends_with("ok") {
@@ -261,12 +266,15 @@ pub fn policy_from(runtime: &serde_json::Value, home: &Path, aurora_home: &Path)
         writable: strs("sandbox_writable"), hide: strs("sandbox_hide") }
 }
 
-/// `runtime.sandbox`: "web" (default), "all" or "off"; anything else is "web".
+/// `runtime.sandbox`: "all" (default), "web" or "off" (or false, R606); anything else is "all".
 pub fn mode_from(runtime: &serde_json::Value) -> &'static str {
-    match runtime["sandbox"].as_str().unwrap_or("web").trim().to_lowercase().as_str() {
-        "all" => "all",
+    if runtime["sandbox"].as_bool() == Some(false) {
+        return "off";
+    }
+    match runtime["sandbox"].as_str().unwrap_or("all").trim().to_lowercase().as_str() {
+        "web" => "web",
         "off" => "off",
-        _ => "web",
+        _ => "all",
     }
 }
 
@@ -312,7 +320,7 @@ mod tests {
 
     fn sh(w: &World, cmd: &str) -> (bool, String) {
         let a = argv(&w.policy, cmd, &w.ws, "/bin/sh", None);
-        let o = Command::new(&a[0]).args(&a[1..]).current_dir(&w.ws).env_clear().envs(env(std::env::vars()))
+        let o = Command::new(&a[0]).args(&a[1..]).current_dir(&w.ws).env_clear().envs(env(crate::env_vars()))
             .env("HOME", &w.home).stdin(std::process::Stdio::null()).output().unwrap();
         (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
     }
@@ -371,8 +379,10 @@ mod tests {
     fn settings_are_read_like_python() {
         let rt = json!({"sandbox": " ALL ", "sandbox_network": false, "sandbox_writable": ["~/r"], "sandbox_hide": []});
         assert_eq!(mode_from(&rt), "all");
-        assert_eq!(mode_from(&json!({"sandbox": "nonsense"})), "web");
-        assert_eq!(mode_from(&json!({})), "web");
+        assert_eq!(mode_from(&json!({"sandbox": "nonsense"})), "all");
+        assert_eq!(mode_from(&json!({})), "all");
+        assert_eq!(mode_from(&json!({"sandbox": false})), "off"); // R606
+        assert_eq!(mode_from(&json!({"sandbox": "Web"})), "web");
         assert!(!policy_from(&rt, Path::new("/h"), Path::new("/h/.aurora")).network);
         let e: Vec<String> = env([("SSH_AUTH_SOCK".to_string(), "x".to_string()), ("A".to_string(), "1".to_string())].into_iter()).into_iter().map(|(k, _)| k).collect();
         assert_eq!(e, ["A", "TMPDIR", "AURORA_SANDBOX"]);

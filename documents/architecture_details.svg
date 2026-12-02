@@ -1,0 +1,258 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1780 2130" role="img" aria-label="Aurora architecture in detail: Python screens, engine and modules, the TurnCore interface, the aurora-core/1 protocol, the Rust crates, and what is outside" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#475569"/></marker></defs>
+<rect width="1780" height="2130" fill="#ffffff"/>
+<rect x="20" y="20" width="1300" height="1106" rx="10" fill="#f1f5f9"/>
+<text x="38" y="44" font-size="13" font-weight="600" fill="#475569" text-anchor="start">Python process: aurora (screens, engine, sessions)</text>
+<rect x="20" y="1226" width="1300" height="884" rx="10" fill="#fff4e6"/>
+<text x="38" y="1250" font-size="13" font-weight="600" fill="#9a3412" text-anchor="start">Rust process: aurora-rs --core (one per model, started by rustcore.py)</text>
+<text x="1570" y="44" font-size="13" font-weight="600" fill="#475569" text-anchor="middle">Outside</text>
+<rect x="40" y="60" width="300" height="108" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="52" y="82" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">tui.py</text>
+<text x="52" y="102" font-size="12" font-weight="400" fill="#475569" text-anchor="start">full-screen terminal (prompt_toolkit)</text>
+<text x="52" y="119" font-size="12" font-weight="400" fill="#475569" text-anchor="start">chat, status bar, menus, approvals</text>
+<text x="52" y="136" font-size="12" font-weight="400" fill="#475569" text-anchor="start">bashmode.py: ! shell</text>
+<text x="52" y="153" font-size="12" font-weight="400" fill="#475569" text-anchor="start">mdrender.py, colors.py, clipboard.py</text>
+<rect x="354" y="60" width="300" height="108" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="366" y="82" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">ui.py</text>
+<text x="366" y="102" font-size="12" font-weight="400" fill="#475569" text-anchor="start">classic REPL (--classic, pipes)</text>
+<text x="366" y="119" font-size="12" font-weight="400" fill="#475569" text-anchor="start">slash commands, approval wording</text>
+<text x="366" y="136" font-size="12" font-weight="400" fill="#475569" text-anchor="start">TerminalFrontend, base of the TUI</text>
+<text x="366" y="153" font-size="12" font-weight="400" fill="#475569" text-anchor="start">man.py: command help</text>
+<rect x="668" y="60" width="300" height="108" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="680" y="82" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">headless.py</text>
+<text x="680" y="102" font-size="12" font-weight="400" fill="#475569" text-anchor="start">aurora -t "task" [--yes] [--json]</text>
+<text x="680" y="119" font-size="12" font-weight="400" fill="#475569" text-anchor="start">never asks: allowlisted or denied</text>
+<text x="680" y="136" font-size="12" font-weight="400" fill="#475569" text-anchor="start">--max-steps, exit code, JSON report</text>
+<rect x="982" y="60" width="318" height="108" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="994" y="82" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">web/ (aurora --web)</text>
+<text x="994" y="102" font-size="12" font-weight="400" fill="#475569" text-anchor="start">server.py: HTTP, bearer token, /api/*</text>
+<text x="994" y="119" font-size="12" font-weight="400" fill="#475569" text-anchor="start">core.py: WebFrontend, one session, queue</text>
+<text x="994" y="136" font-size="12" font-weight="400" fill="#475569" text-anchor="start">notes, attach, export, shares, memory</text>
+<text x="994" y="153" font-size="12" font-weight="400" fill="#475569" text-anchor="start">web denylist, page approvals</text>
+<rect x="40" y="236" width="614" height="108" rx="6" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="52" y="258" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">frontend.py: Frontend (protocol)</text>
+<text x="52" y="278" font-size="12" font-weight="400" fill="#475569" text-anchor="start">stream: on_text, on_think, on_tool_start, on_tool_result, on_usage</text>
+<text x="52" y="295" font-size="12" font-weight="400" fill="#475569" text-anchor="start">ask: approve, ask_continue, ask_secret, secret_challenge</text>
+<text x="52" y="312" font-size="12" font-weight="400" fill="#475569" text-anchor="start">state: notify, invalidate_status, cancelled</text>
+<text x="52" y="329" font-size="12" font-weight="400" fill="#475569" text-anchor="start">one implementation per screen; the engine never imports a UI toolkit</text>
+<rect x="982" y="236" width="318" height="108" rx="6" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="994" y="258" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">service.py (facade)</text>
+<text x="994" y="278" font-size="12" font-weight="400" fill="#475569" text-anchor="start">the web page's only way into the core</text>
+<text x="994" y="295" font-size="12" font-weight="400" fill="#475569" text-anchor="start">sessions, models, config editor, prices</text>
+<text x="994" y="312" font-size="12" font-weight="400" fill="#475569" text-anchor="start">checkpoints, undo, sandbox status</text>
+<text x="994" y="329" font-size="12" font-weight="400" fill="#475569" text-anchor="start">modules looked up at each call</text>
+<path d="M190 168V234" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M504 168V234" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="200" y="206" font-size="12" font-weight="400" fill="#334155" text-anchor="start">implement</text>
+<path d="M1141 168V234" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1151" y="206" font-size="12" font-weight="400" fill="#334155" text-anchor="start">reads and edits</text>
+<path d="M700 168V200H610" fill="none" stroke="#475569" stroke-width="1.5"/>
+<path d="M610 200V234" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M1030 168V214H630" fill="none" stroke="#475569" stroke-width="1.5"/>
+<path d="M630 214V234" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="850" y="208" font-size="12" font-weight="400" fill="#334155" text-anchor="start">implement</text>
+<path d="M818 168V408" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="828" y="310" font-size="12" font-weight="400" fill="#334155" text-anchor="start">all four send turns</text>
+<path d="M1141 344V408" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1151" y="382" font-size="12" font-weight="400" fill="#334155" text-anchor="start">finds modules</text>
+<path d="M347 410V346" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="357" y="382" font-size="12" font-weight="400" fill="#334155" text-anchor="start">calls back: text, approvals, questions</text>
+<rect x="40" y="410" width="1260" height="92" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="52" y="432" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">engine.py: Engine</text>
+<text x="52" y="452" font-size="12" font-weight="400" fill="#475569" text-anchor="start">owns the conversation: provider and model, messages, system prompt, session, config, token and cost counts</text>
+<text x="52" y="469" font-size="12" font-weight="400" fill="#475569" text-anchor="start">around a turn: prompt secret question, budget caps, pre-prompt compaction request, user and assistant records, fallback model</text>
+<text x="52" y="486" font-size="12" font-weight="400" fill="#475569" text-anchor="start">agent.py: AgentCallbacks, Turn, error wording, Explain at the approval gate</text>
+<text x="205" y="532" font-size="13" font-weight="600" fill="#475569" text-anchor="start">modules the engine and screens use</text>
+<rect x="40" y="548" width="300" height="142" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="52" y="570" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">sessions and storage</text>
+<text x="52" y="590" font-size="12" font-weight="400" fill="#475569" text-anchor="start">session.py: JSONL logs</text>
+<text x="52" y="607" font-size="12" font-weight="400" fill="#475569" text-anchor="start">rewind.py: /rewind, /undo, /diff</text>
+<text x="52" y="624" font-size="12" font-weight="400" fill="#475569" text-anchor="start">paths.py: AURORA_HOME, atomic writes</text>
+<text x="52" y="641" font-size="12" font-weight="400" fill="#475569" text-anchor="start">folders.py: chat names and folders</text>
+<text x="52" y="658" font-size="12" font-weight="400" fill="#475569" text-anchor="start">recall.py: search past chats</text>
+<text x="52" y="675" font-size="12" font-weight="400" fill="#475569" text-anchor="start">ctxtree.py: /context</text>
+<rect x="360" y="548" width="300" height="142" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="372" y="570" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">configuration and keys</text>
+<text x="372" y="590" font-size="12" font-weight="400" fill="#475569" text-anchor="start">config.py: YAML, ${VAR}, write-back</text>
+<text x="372" y="607" font-size="12" font-weight="400" fill="#475569" text-anchor="start">configedit.py, modelcfg.py: text edits</text>
+<text x="372" y="624" font-size="12" font-weight="400" fill="#475569" text-anchor="start">keystore.py: keyring or encrypted file</text>
+<text x="372" y="641" font-size="12" font-weight="400" fill="#475569" text-anchor="start">__main__.py: flags, key, wipe</text>
+<rect x="680" y="548" width="300" height="142" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="692" y="570" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">rules, tools list, shell</text>
+<text x="692" y="590" font-size="12" font-weight="400" fill="#475569" text-anchor="start">approve.py: rule files, rule wording</text>
+<text x="692" y="607" font-size="12" font-weight="400" fill="#475569" text-anchor="start">tools.py: tool specs, shell runner</text>
+<text x="692" y="624" font-size="12" font-weight="400" fill="#475569" text-anchor="start">sandbox.py: box for MCP, shell runner</text>
+<text x="692" y="641" font-size="12" font-weight="400" fill="#475569" text-anchor="start">secrets.py: redaction of found values</text>
+<text x="692" y="658" font-size="12" font-weight="400" fill="#475569" text-anchor="start">guard.py: is the web page served?</text>
+<text x="692" y="675" font-size="12" font-weight="400" fill="#475569" text-anchor="start">tokens.py: estimates for display</text>
+<rect x="1000" y="548" width="300" height="142" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="1012" y="570" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">commands and extensions</text>
+<text x="1012" y="590" font-size="12" font-weight="400" fill="#475569" text-anchor="start">skills.py, bootstrap.py, gitcommit.py</text>
+<text x="1012" y="607" font-size="12" font-weight="400" fill="#475569" text-anchor="start">trybox.py, diagnose.py</text>
+<text x="1012" y="624" font-size="12" font-weight="400" fill="#475569" text-anchor="start">extensions.py: discovery</text>
+<text x="1012" y="641" font-size="12" font-weight="400" fill="#475569" text-anchor="start">mcp.py: MCP stdio client</text>
+<text x="1012" y="658" font-size="12" font-weight="400" fill="#475569" text-anchor="start">exthost.py: runs beside the core</text>
+<text x="1012" y="675" font-size="12" font-weight="400" fill="#475569" text-anchor="start">htmltext.py: web page text</text>
+<path d="M190 502V546" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M510 502V546" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M830 502V546" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M1150 502V546" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="40" y="718" width="1260" height="92" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="52" y="740" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">providers/ (side requests and bridged providers)</text>
+<text x="52" y="760" font-size="12" font-weight="400" fill="#475569" text-anchor="start">base.py: contract, side_completion · openai_compat.py: OpenRouter, llama.cpp, Ollama · happy_eyeballs.py: IPv4/IPv6 race</text>
+<text x="52" y="777" font-size="12" font-weight="400" fill="#475569" text-anchor="start">used for Explain, commit drafts and side questions</text>
+<text x="52" y="794" font-size="12" font-weight="400" fill="#475569" text-anchor="start">with --provider-bridge, also runs the model requests of a turn for the core</text>
+<path d="M30 456H40" stroke="#475569" stroke-width="1.5"/>
+<path d="M30 456V764H38" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="40" y="868" width="1260" height="92" rx="6" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="52" y="890" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">turncore.py: TurnCore (interface)</text>
+<text x="52" y="910" font-size="12" font-weight="400" fill="#475569" text-anchor="start">run_turn: one user turn · compact: fold the history · scan_secrets: find secrets in a text</text>
+<text x="52" y="927" font-size="12" font-weight="400" fill="#475569" text-anchor="start">describe: the core line of /status · program: the program and its build</text>
+<text x="52" y="944" font-size="12" font-weight="400" fill="#475569" text-anchor="start">the only file that picks the core; use() swaps it in tests; CoreUnavailable means nothing ran</text>
+<path d="M1300 456H1310V850H670" fill="none" stroke="#475569" stroke-width="1.5"/>
+<path d="M670 850V866" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="680" y="842" font-size="12" font-weight="400" fill="#334155" text-anchor="start">turns, compactions, secret scans</text>
+<rect x="40" y="1004" width="1260" height="106" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="52" y="1026" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">rustcore.py: adapter</text>
+<text x="52" y="1046" font-size="12" font-weight="400" fill="#475569" text-anchor="start">finds aurora-rs: AURORA_RS, PATH, target/release, target/debug; starts one core per model and restarts it when model, config or binary changes</text>
+<text x="52" y="1063" font-size="12" font-weight="400" fill="#475569" text-anchor="start">turns messages into Frontend calls, writes the records the core sends, answers its questions</text>
+<text x="52" y="1080" font-size="12" font-weight="400" fill="#475569" text-anchor="start">a core silent for 15 s after a cancel, or that sends an unreadable line, is killed; the next turn starts a new one</text>
+<text x="52" y="1097" font-size="12" font-weight="400" fill="#475569" text-anchor="start">without aurora-rs a turn fails with the install hint: there is no other loop</text>
+<path d="M670 960V1002" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="680" y="986" font-size="12" font-weight="400" fill="#334155" text-anchor="start">implemented by</text>
+<path d="M20 1176H1320" stroke="#c2410c" stroke-width="1.2" stroke-dasharray="6 5"/>
+<path d="M300 1110V1266" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="312" y="1146" font-size="12" font-weight="400" fill="#334155" text-anchor="start">requests (stdin): turn, answer, cancel,</text>
+<text x="312" y="1163" font-size="12" font-weight="400" fill="#334155" text-anchor="start">compact, provider_chunk, shutdown</text>
+<path d="M780 1266V1110" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="792" y="1146" font-size="12" font-weight="400" fill="#334155" text-anchor="start">messages (stdout): ready, event, log, approve, continue, secret,</text>
+<text x="792" y="1163" font-size="12" font-weight="400" fill="#334155" text-anchor="start">budget, plan, steer, provider, compacted, done</text>
+<text x="312" y="1200" font-size="12" font-weight="400" fill="#334155" text-anchor="start">aurora-core/1: one JSON object per line, at most 256 MiB</text>
+<text x="792" y="1200" font-size="12" font-weight="400" fill="#334155" text-anchor="start">scans run in a separate process: aurora-rs --secrets-scan</text>
+<rect x="40" y="1268" width="1260" height="92" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="52" y="1290" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-cli (the aurora-rs program)</text>
+<text x="52" y="1310" font-size="12" font-weight="400" fill="#475569" text-anchor="start">main.rs: flags, wiring of the crates · coreserve.rs: the protocol server · headless.rs: its own headless mode</text>
+<text x="52" y="1327" font-size="12" font-weight="400" fill="#475569" text-anchor="start">--core: serve one front end · --web: refuse secret and policy paths · --provider-bridge: Python runs the model requests</text>
+<text x="52" y="1344" font-size="12" font-weight="400" fill="#475569" text-anchor="start">depends on all four crates below</text>
+<rect x="40" y="1430" width="380" height="176" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="52" y="1452" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-providers</text>
+<text x="52" y="1472" font-size="12" font-weight="400" fill="#475569" text-anchor="start">openai_compat.rs: requests, streaming, usage</text>
+<text x="52" y="1489" font-size="12" font-weight="400" fill="#475569" text-anchor="start">sse.rs: server-sent events</text>
+<text x="52" y="1506" font-size="12" font-weight="400" fill="#475569" text-anchor="start">net.rs: endpoints, connect timeouts</text>
+<text x="52" y="1523" font-size="12" font-weight="400" fill="#475569" text-anchor="start">retries, rate limits, error wording</text>
+<text x="52" y="1540" font-size="12" font-weight="400" fill="#475569" text-anchor="start">think and text streams, tool calls</text>
+<text x="52" y="1557" font-size="12" font-weight="400" fill="#475569" text-anchor="start">implements Provider</text>
+<rect x="480" y="1430" width="380" height="312" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="492" y="1452" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-core</text>
+<text x="492" y="1472" font-size="12" font-weight="400" fill="#475569" text-anchor="start">agent.rs: the loop</text>
+<text x="492" y="1489" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  1  fold the history if over threshold</text>
+<text x="492" y="1506" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  2  request the model, stream the reply</text>
+<text x="492" y="1523" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  3  scan reply and tool arguments</text>
+<text x="492" y="1540" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  4  budget, plan mode, approval gate</text>
+<text x="492" y="1557" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  5  checkpoint, run the tools</text>
+<text x="492" y="1574" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  6  scan tool output, take typed lines</text>
+<text x="492" y="1591" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  7  stop on a repeat, cap, cancel or done</text>
+<text x="492" y="1608" font-size="12" font-weight="400" fill="#475569" text-anchor="start">secrets.rs: detect, redact, allowlist</text>
+<text x="492" y="1625" font-size="12" font-weight="400" fill="#475569" text-anchor="start">compact.rs: token estimates, every fold</text>
+<text x="492" y="1642" font-size="12" font-weight="400" fill="#475569" text-anchor="start">traits: Provider, Tool, Frontend,</text>
+<text x="492" y="1659" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  ApprovalPolicy, SessionLog, Checkpointer</text>
+<text x="492" y="1676" font-size="12" font-weight="400" fill="#475569" text-anchor="start">imports no other Aurora crate</text>
+<rect x="920" y="1430" width="380" height="312" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="932" y="1452" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-tools</text>
+<text x="932" y="1472" font-size="12" font-weight="400" fill="#475569" text-anchor="start">fs.rs: read, write, edit, list</text>
+<text x="932" y="1489" font-size="12" font-weight="400" fill="#475569" text-anchor="start">patch.rs: apply_patch</text>
+<text x="932" y="1506" font-size="12" font-weight="400" fill="#475569" text-anchor="start">search.rs: grep, find_files</text>
+<text x="932" y="1523" font-size="12" font-weight="400" fill="#475569" text-anchor="start">command.rs: run_command</text>
+<text x="932" y="1540" font-size="12" font-weight="400" fill="#475569" text-anchor="start">jobs.rs: background jobs, wait_until,</text>
+<text x="932" y="1557" font-size="12" font-weight="400" fill="#475569" text-anchor="start">  check_command, cancel_command</text>
+<text x="932" y="1574" font-size="12" font-weight="400" fill="#475569" text-anchor="start">sandbox.rs: bubblewrap, sandbox-exec</text>
+<text x="932" y="1591" font-size="12" font-weight="400" fill="#475569" text-anchor="start">guard.rs: web page path guard</text>
+<text x="932" y="1608" font-size="12" font-weight="400" fill="#475569" text-anchor="start">url.rs: which fetches need approval</text>
+<text x="932" y="1625" font-size="12" font-weight="400" fill="#475569" text-anchor="start">skills.rs: skills</text>
+<text x="932" y="1642" font-size="12" font-weight="400" fill="#475569" text-anchor="start">ext.rs: aurora-ext/1 client</text>
+<text x="932" y="1659" font-size="12" font-weight="400" fill="#475569" text-anchor="start">implements Tool</text>
+<rect x="480" y="1820" width="820" height="176" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="492" y="1842" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-storage</text>
+<text x="492" y="1862" font-size="12" font-weight="400" fill="#475569" text-anchor="start">config.rs, paths.rs, pathlike.rs: config and paths, same formats as Python</text>
+<text x="492" y="1879" font-size="12" font-weight="400" fill="#475569" text-anchor="start">keystore.rs: API keys</text>
+<text x="492" y="1896" font-size="12" font-weight="400" fill="#475569" text-anchor="start">rules.rs: the one allow and deny matcher · approvals.rs: the approval gate, rule files</text>
+<text x="492" y="1913" font-size="12" font-weight="400" fill="#475569" text-anchor="start">rewind.rs: checkpoints before each gated call, crash-safe</text>
+<text x="492" y="1930" font-size="12" font-weight="400" fill="#475569" text-anchor="start">session.rs: records, sent to Python as log messages when serving the protocol</text>
+<text x="492" y="1947" font-size="12" font-weight="400" fill="#475569" text-anchor="start">bootstrap.rs: the start prompt for its own headless mode</text>
+<path d="M230 1360V1428" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M670 1360V1428" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M1110 1360V1428" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="680" y="1398" font-size="12" font-weight="400" fill="#334155" text-anchor="start">uses</text>
+<path d="M420 1520H478" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M920 1520H862" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="425" y="1512" font-size="11" font-weight="400" fill="#334155" text-anchor="start">traits</text>
+<text x="868" y="1512" font-size="11" font-weight="400" fill="#334155" text-anchor="start">traits</text>
+<path d="M670 1820V1744" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="680" y="1786" font-size="12" font-weight="400" fill="#334155" text-anchor="start">implements traits</text>
+<path d="M1110 1742V1818" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1120" y="1786" font-size="12" font-weight="400" fill="#334155" text-anchor="start">uses</text>
+<path d="M60 1360V1400H30V1908H478" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="50" y="1900" font-size="12" font-weight="400" fill="#334155" text-anchor="start">aurora-cli also uses it directly</text>
+<rect x="1400" y="60" width="340" height="108" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="1412" y="82" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">people and browsers</text>
+<text x="1412" y="102" font-size="12" font-weight="400" fill="#475569" text-anchor="start">terminal user: TUI, REPL</text>
+<text x="1412" y="119" font-size="12" font-weight="400" fill="#475569" text-anchor="start">scripts: aurora -t</text>
+<text x="1412" y="136" font-size="12" font-weight="400" fill="#475569" text-anchor="start">phone or browser: the web page</text>
+<text x="1412" y="153" font-size="12" font-weight="400" fill="#475569" text-anchor="start">shared links: one chat, read-only</text>
+<rect x="1400" y="410" width="340" height="244" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="1412" y="432" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">AURORA_HOME</text>
+<text x="1412" y="452" font-size="12" font-weight="400" fill="#475569" text-anchor="start">sessions/*.jsonl: written by Python</text>
+<text x="1412" y="469" font-size="12" font-weight="400" fill="#475569" text-anchor="start">state.yaml: last model, settings</text>
+<text x="1412" y="486" font-size="12" font-weight="400" fill="#475569" text-anchor="start">config.local.yaml: this machine</text>
+<text x="1412" y="503" font-size="12" font-weight="400" fill="#475569" text-anchor="start">allowlist.yaml, denylist.yaml: rules</text>
+<text x="1412" y="520" font-size="12" font-weight="400" fill="#475569" text-anchor="start">checkpoints/: shadow git repositories</text>
+<text x="1412" y="537" font-size="12" font-weight="400" fill="#475569" text-anchor="start">extensions/: user extensions</text>
+<text x="1412" y="554" font-size="12" font-weight="400" fill="#475569" text-anchor="start">skills, start prompt</text>
+<text x="1412" y="571" font-size="12" font-weight="400" fill="#475569" text-anchor="start">web-notes/, web-chats.json</text>
+<text x="1412" y="588" font-size="12" font-weight="400" fill="#475569" text-anchor="start">workspace/: Input and outputs</text>
+<text x="1412" y="605" font-size="12" font-weight="400" fill="#475569" text-anchor="start">sandbox/: the box's tmp</text>
+<text x="1412" y="622" font-size="12" font-weight="400" fill="#475569" text-anchor="start">key store: keyring or file</text>
+<rect x="1400" y="1268" width="340" height="142" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="1412" y="1290" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">python -m aurora.exthost</text>
+<text x="1412" y="1310" font-size="12" font-weight="400" fill="#475569" text-anchor="start">extension host, a separate process</text>
+<text x="1412" y="1327" font-size="12" font-weight="400" fill="#475569" text-anchor="start">bundled: web, MCP, lint, recall, prices</text>
+<text x="1412" y="1344" font-size="12" font-weight="400" fill="#475569" text-anchor="start">web_search, web_fetch, lint_check</text>
+<text x="1412" y="1361" font-size="12" font-weight="400" fill="#475569" text-anchor="start">session_search, session_read</text>
+<text x="1412" y="1378" font-size="12" font-weight="400" fill="#475569" text-anchor="start">MCP servers, user extensions</text>
+<rect x="1400" y="1480" width="340" height="108" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="1412" y="1502" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">model server</text>
+<text x="1412" y="1522" font-size="12" font-weight="400" fill="#475569" text-anchor="start">OpenAI-compatible HTTP API</text>
+<text x="1412" y="1539" font-size="12" font-weight="400" fill="#475569" text-anchor="start">OpenRouter (remote)</text>
+<text x="1412" y="1556" font-size="12" font-weight="400" fill="#475569" text-anchor="start">llama.cpp, Ollama (local)</text>
+<text x="1412" y="1573" font-size="12" font-weight="400" fill="#475569" text-anchor="start">prompt cache, usage and cost</text>
+<rect x="1400" y="1660" width="340" height="108" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="1412" y="1682" font-size="14" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace">command sandbox</text>
+<text x="1412" y="1702" font-size="12" font-weight="400" fill="#475569" text-anchor="start">bubblewrap (Linux), sandbox-exec (macOS)</text>
+<text x="1412" y="1719" font-size="12" font-weight="400" fill="#475569" text-anchor="start">runtime.sandbox: all by default</text>
+<text x="1412" y="1736" font-size="12" font-weight="400" fill="#475569" text-anchor="start">writes: workspace and its own tmp</text>
+<text x="1412" y="1753" font-size="12" font-weight="400" fill="#475569" text-anchor="start">optional: no network, hidden paths</text>
+<path d="M1398 114H1302" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M1300 440H1398" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1350" y="432" font-size="11" font-weight="400" fill="#334155" text-anchor="middle">writes</text>
+<path d="M1300 1600H1335V1340H1398" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1330" y="1424" font-size="11" font-weight="400" fill="#334155" text-anchor="end">aurora-ext/1</text>
+<path d="M230 1606V1630H440V1410H1366V1534H1398" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="240" y="1622" font-size="11" font-weight="400" fill="#334155" text-anchor="start">HTTP</text>
+<path d="M1300 750H1350V1500H1398" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1358" y="1120" font-size="11" font-weight="400" fill="#334155" text-anchor="start">side requests, HTTP</text>
+<path d="M1300 1714H1398" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1350" y="1706" font-size="11" font-weight="400" fill="#334155" text-anchor="middle">runs in</text>
+<path d="M1300 1908H1760V530H1742" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="1480" y="1900" font-size="11" font-weight="400" fill="#334155" text-anchor="start">reads and writes rules, checkpoints, config</text>
+<rect x="1400" y="236" width="18" height="18" rx="4" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="1428" y="250" font-size="12" font-weight="400" fill="#334155" text-anchor="start">interface</text>
+<rect x="1400" y="262" width="18" height="18" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="1428" y="276" font-size="12" font-weight="400" fill="#334155" text-anchor="start">Python module</text>
+<rect x="1400" y="288" width="18" height="18" rx="4" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="1428" y="302" font-size="12" font-weight="400" fill="#334155" text-anchor="start">Rust crate</text>
+<rect x="1400" y="314" width="18" height="18" rx="4" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="1428" y="328" font-size="12" font-weight="400" fill="#334155" text-anchor="start">outside the two processes</text>
+<text x="40" y="2040" font-size="12" font-weight="400" fill="#334155" text-anchor="start">Dependencies point one way: cli → providers, core, tools, storage; tools → core, storage; providers → core; storage → core.</text>
+<text x="40" y="2064" font-size="12" font-weight="400" fill="#334155" text-anchor="start">tests/test_architecture.py enforces the Python boundaries: only turncore.py imports rustcore.py; web/ reaches the core only through service.py.</text>
+<text x="40" y="2088" font-size="12" font-weight="400" fill="#334155" text-anchor="start">The short version of this diagram is architecture.svg.</text>
+</svg>

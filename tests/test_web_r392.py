@@ -10,7 +10,8 @@ import pytest
 
 from aurora.providers.base import ToolCall, TurnResult
 from aurora.web import core as web_core
-from aurora.web import folders, notes
+from aurora import folders
+from aurora.web import notes
 from aurora.web import server as web_server
 from aurora.web.core import WebFrontend, WebSession
 from tests.test_web import app, call, types, wait_for  # noqa: F401  (fixture)
@@ -67,7 +68,8 @@ def test_bug7_a_fresh_page_never_starts_inside_a_reply(app, monkeypatch):
     s.emit("user", text="two")
     s.emit("text", text="x")
     evs = s.wait_events(0, 0.01)
-    assert evs[0]["type"] == "user" and evs[0]["text"] == "two"
+    assert evs[0]["text"] == web_core.TRIMMED          # R667: it says the start is not there
+    assert evs[1]["type"] == "user" and evs[1]["text"] == "two"
 
 
 def test_bug8_new_chat_holds_the_turn_slot(app):
@@ -237,7 +239,7 @@ def test_web_denylist_wins_even_with_auto_approve_on(app):
     app.s.auto = True
     fe = WebFrontend(app.s)
     ans = fe.approve("run_command", {"command": "sudo rm -rf /tmp/x"}, "")
-    assert ans[0] == "n" and "denylist" in ans[1]
+    assert ans[0] == "n" and "policy blocks this command" in ans[1]   # R617's wording
     assert fe.approve("run_command", {"command": "ls -la"}, "") == "y"
     assert web_core.web_denied("run_command", {"command": "git push origin main"})
     assert not web_core.web_denied("run_command", {"command": "git status"})

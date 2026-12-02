@@ -19,6 +19,8 @@ pub enum AgentEvent {
     ToolResult { name: String, output: String, args: Args },
     /// Provider-reported token counts for one request (0 when not reported).
     Usage { input_tokens: u64, output_tokens: u64, cached_input_tokens: u64 },
+    /// R712: tokens of a request outside the turn's rounds (a compaction's summary): spent, but not the context gauge.
+    Spend { input_tokens: u64, output_tokens: u64, cached_input_tokens: u64 },
     /// An out-of-band notice (retry, interrupt, policy refusal, error).
     Notice { message: String },
 }

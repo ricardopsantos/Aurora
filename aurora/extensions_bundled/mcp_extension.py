@@ -17,7 +17,7 @@ def register(engine):
     if not servers:
         return [], {}
     from aurora import mcp
-    manager = mcp.MCPManager(servers)
+    manager = mcp.MCPManager(servers, engine.cfg.get("runtime") or {})
     # kept alive for the session (atexit closes it); manager.errors (per-
     # server startup failures) surfaces through engine.extension_warnings,
     # same as any other extension issue — no print() here, this file runs

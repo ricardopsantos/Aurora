@@ -9,6 +9,8 @@ pub struct Hunk {
     pub header: String,
     /// R220: old lines differ from new lines (not the same as `old != new`).
     pub changed: bool,
+    /// R587: every line is removed, so the lines' own newline goes too.
+    pub drops_lines: bool,
 }
 
 /// Python `str.splitlines()`.
@@ -76,7 +78,12 @@ fn is_file_header(lines: &[&str], i: usize) -> bool {
 }
 
 pub fn parse(diff: &str) -> Result<Vec<Hunk>, String> {
-    let lines = py_splitlines(diff);
+    // R657: a diff's lines end at a newline only (a form feed or U+2028 inside a line is text)
+    let diff = diff.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = diff.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
     let mut hunks = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -123,7 +130,7 @@ pub fn parse(diff: &str) -> Result<Vec<Hunk>, String> {
                 py_repr(&header)
             ));
         }
-        hunks.push(Hunk { old: old.join("\n"), new: new.join("\n"), header, changed: old != new });
+        hunks.push(Hunk { old: old.join("\n"), new: new.join("\n"), header, changed: old != new, drops_lines: new.is_empty() });
     }
     if hunks.is_empty() {
         return Err("no hunks found — expected a unified diff (\"@@ ... @@\" hunk headers)".into());
@@ -209,8 +216,16 @@ pub fn apply(text: &str, hunks: &[Hunk]) -> Result<String, String> {
             1 => {}
             n => return Err(format!("hunk {}: context matches {n} times — add more surrounding lines to make it unique", py_repr(&h.header))),
         }
-        let i = hits[0];
-        text = format!("{}{}{}", &text[..i], h.new, &text[i + h.old.len()..]);
+        let (mut i, mut end) = (hits[0], hits[0] + h.old.len());
+        if h.drops_lines {
+            // R587: take the removed lines' newline too
+            if end < text.len() {
+                end += 1;
+            } else {
+                i = i.saturating_sub(1);
+            }
+        }
+        text = format!("{}{}{}", &text[..i], h.new, &text[end..]);
     }
     Ok(text)
 }
@@ -279,6 +294,12 @@ mod tests {
         // R236: a removed '---' line is content, not a file header
         let h = parse("@@ -1,2 +1 @@\n a\n----\n").unwrap();
         assert_eq!(apply("a\n---\nb", &h).unwrap(), "a\nb");
+        // R587: removing lines with no context leaves no blank line behind
+        let h = parse("@@ -2 +1,0 @@\n-b\n").unwrap();
+        assert_eq!(apply("a\nb\nc\n", &h).unwrap(), "a\nc\n");
+        assert_eq!(apply("a\nb", &h).unwrap(), "a");
+        let h = parse("@@ -1,2 +0,0 @@\n-a\n-b\n").unwrap();
+        assert_eq!(apply("a\nb\nc\n", &h).unwrap(), "c\n");
     }
 
     #[test]

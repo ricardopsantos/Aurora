@@ -59,6 +59,11 @@ pub(crate) fn arg_int(args: &Args, key: &str) -> Result<i64, ()> {
     }
 }
 
+/// The environment as text; a variable that is not UTF-8 is left out (`std::env::vars` panics on one).
+pub(crate) fn env_vars() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+}
+
 pub(crate) fn arg_bool(args: &Args, key: &str) -> bool {
     match args.get(key) {
         Some(Value::Bool(b)) => *b,

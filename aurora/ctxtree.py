@@ -104,7 +104,7 @@ def _collect(session_id: str) -> tuple[list, bool]:
             status = r.get("status")
             if status is None:
                 legacy = True          # pre-R133: outcome was never written
-            name = r.get("name") or "?"
+            name = visible(str(r.get("name") or "?"))          # R663: the model chooses it
             pending = turn.pending_approval
             if pending and pending[0] and pending[0] != name:
                 # the pending approval belongs to a call that produced no
@@ -122,13 +122,17 @@ def _collect(session_id: str) -> tuple[list, bool]:
                 legacy = True
             turn = None
         elif ev == "compact":
-            _flush_approval(turn)
-            rows.append(("compact", r.get("folded") or 0,
-                         r.get("used_before"), r.get("used_after")))
-            turn = None
+            fold = ("compact", r.get("folded") or 0, r.get("used_before"), r.get("used_after"))
+            if turn is None:
+                rows.append(fold)
+            else:
+                # R663: a fold in the MIDDLE of a turn (auto-compact between rounds) does not end it. Ending it here
+                # dropped the rest of the turn: its tools, tokens and cost, shown as "no reply logged". The fold is
+                # listed before the turn, whose figures are the newer ones.
+                rows.insert(len(rows) - 1 - rows[::-1].index(turn), fold)
         elif ev == "model_switch":
             _flush_approval(turn)
-            rows.append(("model", r.get("model") or "?"))
+            rows.append(("model", visible(str(r.get("model") or "?"))))
         elif ev in ("clear", "reset"):
             # bug fix (2026-07-27): /clear (and /reset, which calls it)
             # were EXCLUDED from `wanted` entirely — R96e's prefilter
@@ -496,7 +500,7 @@ def report(engine, arg: str) -> str:
     for w in arg.split():
         if w.lower() == "all":
             limit = None
-        elif w.isdigit() and int(w) and len(w) < _SESSION_ID_LEN:
+        elif w.isdecimal() and int(w) and len(w) < _SESSION_ID_LEN:
             # a bare number is a turn count, not a session id. R246: the
             # length test is what makes that true. Session ids are 12 HEX
             # chars — `uuid4().hex[:12]` — and roughly one in 300 of them

@@ -56,8 +56,8 @@ def _docx(data: bytes) -> str:
     paras = []
     for p in root.iter():
         if _local(p.tag) == "p":
-            paras.append("".join((t.text or "") if _local(t.tag) == "t" else ("\t" if _local(t.tag) == "tab" else "")
-                                 for t in p.iter()))
+            paras.append("".join((t.text or "") if _local(t.tag) == "t" else {"tab": "\t", "br": "\n", "cr": "\n"}.get(_local(t.tag), "")
+                                 for t in p.iter() if not (_local(t.tag) == "tab" and t.attrib)))   # R694: a tab stop's setting is not a tab
     return "\n".join(paras)
 
 
@@ -69,7 +69,10 @@ def _pptx(data: bytes) -> str:
         for i, n in enumerate(slides, 1):
             if size > MAX_TEXT:                    # R523: past the cut, the rest is never shown
                 break
-            texts = [t.text or "" for t in _zip_xml(z, n).iter() if _local(t.tag) == "t"]
+            root = _zip_xml(z, n)
+            paras = [p for p in root.iter() if _local(p.tag) == "p"] or [root]      # R672: runs of one paragraph stay together
+            texts = ["".join((t.text or "") if _local(t.tag) == "t" else "\n" if _local(t.tag) == "br" else ""
+                             for t in p.iter()) for p in paras]
             out.append(f"--- slide {i} ---\n" + "\n".join(x for x in texts if x))
             size += len(out[-1]) + 1
     return "\n".join(out)
@@ -81,10 +84,16 @@ def _xlsx(data: bytes) -> str:
         if "xl/sharedStrings.xml" in z.namelist():
             for si in _zip_xml(z, "xl/sharedStrings.xml"):
                 shared.append("".join(t.text or "" for t in si.iter() if _local(t.tag) == "t"))
-        names = {}
+        names, rels = {}, {}
+        if "xl/_rels/workbook.xml.rels" in z.namelist():
+            for r in _zip_xml(z, "xl/_rels/workbook.xml.rels"):
+                m = re.search(r"worksheets/sheet(\d+)\.xml$", r.get("Target") or "")
+                if m:
+                    rels[r.get("Id")] = int(m.group(1))
         if "xl/workbook.xml" in z.namelist():
             for i, sh in enumerate((e for e in _zip_xml(z, "xl/workbook.xml").iter() if _local(e.tag) == "sheet"), 1):
-                names[i] = sh.get("name", f"sheet{i}")
+                rid = next((v for k, v in sh.attrib.items() if _local(k) == "id"), None)
+                names[rels.get(rid, i)] = sh.get("name", f"sheet{i}")
         sheets = sorted((n for n in z.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
                         key=lambda n: int(re.search(r"(\d+)\.xml", n).group(1)))
         out, size = [], 0
@@ -98,6 +107,12 @@ def _xlsx(data: bytes) -> str:
                     continue
                 cells = []
                 for c in row:
+                    col = re.match(r"[A-Z]{1,3}", c.get("r") or "")      # R636: blank cells are left out of the file
+                    if col:
+                        at = 0
+                        for ch in col.group():
+                            at = at * 26 + ord(ch) - 64
+                        cells.extend([""] * min(at - 1 - len(cells), 16384))
                     v = next((x for x in c if _local(x.tag) == "v"), None)
                     isv = next((x for x in c if _local(x.tag) == "is"), None)
                     if c.get("t") == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
@@ -117,8 +132,22 @@ def _odf(data: bytes) -> str:
     out = []
     for e in root.iter():
         if _local(e.tag) in ("p", "h"):
-            out.append("".join(e.itertext()))
+            out.append(_odf_text(e))
     return "\n".join(out)
+
+
+def _odf_text(e: ET.Element) -> str:
+    """R672: a paragraph's text; tabs, line breaks and runs of spaces are elements in OpenDocument."""
+    out = [e.text or ""]
+    for c in e:
+        tag = _local(c.tag)
+        if tag == "s":
+            n = next((v for k, v in c.attrib.items() if _local(k) == "c"), "1")
+            out.append(" " * min(int(n), 1000) if n.isdigit() else " ")
+        else:
+            out.append({"tab": "\t", "line-break": "\n"}.get(tag) or _odf_text(c))
+        out.append(c.tail or "")
+    return "".join(out)
 
 
 def _pdf(data: bytes) -> str:
@@ -128,11 +157,17 @@ def _pdf(data: bytes) -> str:
         raise Unsupported("PDF needs the pypdf package on the server")
     r = PdfReader(io.BytesIO(data))
     if r.is_encrypted:
-        raise Unsupported("the PDF is password-protected")
-    out = []
+        try:
+            opened = r.decrypt("")        # R694: many PDFs only restrict printing or copying: they open without a password
+        except Exception:
+            opened = 0
+        if not opened:
+            raise Unsupported("the PDF is password-protected")
+    out, size = [], 0
     for i, pg in enumerate(r.pages, 1):
         out.append(f"--- page {i} ---\n" + (pg.extract_text() or ""))
-        if sum(map(len, out)) > MAX_TEXT:
+        size += len(out[-1])
+        if size > MAX_TEXT:
             break
     return "\n".join(out)
 
@@ -143,15 +178,61 @@ def _html(data: bytes) -> str:
     return html.unescape(service.html_to_plain(t))
 
 
+_RTF = re.compile(r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\(.)|([{}])|[\r\n]+|([^\\{}\r\n]+)", re.S)
+_RTF_HIDDEN = {"fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "listtable", "listoverridetable",
+               "themedata", "datastore", "fldinst"}
+_RTF_CHARS = {"par": "\n", "line": "\n", "row": "\n", "tab": "\t", "cell": "\t", "emdash": "—", "endash": "–",
+              "bullet": "•", "lquote": "‘", "rquote": "’", "ldblquote": "“", "rdblquote": "”"}
+
+
 def _rtf(data: bytes) -> str:
-    t = data.decode("latin-1")
-    t = re.sub(r"\\'([0-9a-f]{2})", lambda m: bytes.fromhex(m.group(1)).decode("cp1252", "replace"), t)
-    t = re.sub(r"\\par[d]?\b", "\n", t)
-    t = re.sub(r"\\[a-zA-Z]+-?\d* ?|[{}]", "", t)
-    return t
+    """R672: the text of the document only: the font, colour and style tables and other hidden groups are left out."""
+    out, stack = [], []
+    hidden, uc, skip = False, 1, 0          # skip: fallback characters still to drop after a \u
+    for m in _RTF.finditer(data.decode("latin-1")):
+        word, num, hexa, esc, brace, text = m.groups()
+        if brace:
+            if brace == "{":
+                stack.append((hidden, uc))
+            elif stack:
+                hidden, uc = stack.pop()
+            skip = 0
+        elif word:
+            if word in _RTF_HIDDEN:
+                hidden = True
+            elif word == "uc" and num:
+                uc = max(0, int(num))
+            elif word == "u" and num:
+                if not hidden:
+                    out.append(chr(int(num) % 65536))
+                skip = uc
+            elif skip:
+                skip -= 1
+            elif not hidden:
+                out.append(_RTF_CHARS.get(word, ""))
+        elif hexa:
+            if skip:
+                skip -= 1
+            elif not hidden:
+                out.append(bytes.fromhex(hexa).decode("cp1252", "replace"))
+        elif esc:
+            if esc == "*":
+                hidden = True
+            elif skip:
+                skip -= 1
+            elif not hidden:
+                out.append({"~": " ", "_": "-", "\n": "\n", "\r": "\n"}.get(esc, esc if esc in "\\{}" else ""))
+        elif text:
+            if skip:
+                text, skip = text[skip:], max(0, skip - len(text))
+            if not hidden:
+                out.append(text)
+    return "".join(out).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def _plain(data: bytes) -> str:
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") and data[2:4] != b"\0\0":    # R687: UTF-16 text says so in its first two bytes
+        return data.decode("utf-16", "replace")
     if b"\0" in data[:8192]:
         raise Unsupported("this looks like a binary file, not a supported document or image")
     return data.decode("utf-8", "replace")
@@ -274,8 +355,12 @@ def save_original(name: str, data: bytes) -> str:
     import os
     f = _input_name(_input_folder(), name)
     fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as out:
-        out.write(data)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+    except BaseException:
+        f.unlink(missing_ok=True)
+        raise
     return str(f)
 
 
@@ -345,6 +430,37 @@ def file_path(name: str, kind: str = "input"):
     return f if f.parent == d and f.is_file() else None   # resolve(): a symlink out of the folder is refused
 
 
+
+_IMG_SRC = re.compile(r"""(\bsrc\s*=\s*)(["'])(/[^"'<>]+?)\2""", re.I)
+_IMG_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+             ".svg": "image/svg+xml"}
+INLINE_MAX = 8_000_000            # one picture, inlined; a bigger one keeps its path
+
+
+def html_inline_images(f) -> bytes:
+    """An HTML file Aurora wrote, with each src= pointing at a picture in the workspace (input or outputs) replaced by
+    that picture as a data: URL, so the page shows it in the preview and after download. Paths outside the workspace,
+    non-pictures and missing files are left alone: only the user's own workspace pictures are read."""
+    from ..service import aurora_home
+    raw = f.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+        ws = (aurora_home() / WORKSPACE).resolve()
+    except (UnicodeDecodeError, OSError):
+        return raw
+
+    def one(m):
+        from pathlib import Path
+        try:
+            p = Path(html.unescape(m.group(3))).resolve()
+            mime = _IMG_MIME.get(_ext(p.name))
+            if not mime or ws not in p.parents or not p.is_file() or p.stat().st_size > INLINE_MAX:
+                return m.group(0)
+            return m.group(1) + m.group(2) + "data:" + mime + ";base64," + base64.b64encode(p.read_bytes()).decode() + m.group(2)
+        except (OSError, ValueError):
+            return m.group(0)
+    return _IMG_SRC.sub(one, text).encode("utf-8")
+
 _THUMBS: dict[tuple, bytes] = {}
 THUMB_CACHE = 256                 # R521: thumbnails kept, keyed by file, mtime, size and side
 
@@ -398,7 +514,7 @@ def _thumbnail(f, ext: str, side: int):
 # svg and html are previewed as source text (as a document in this origin they could run script).
 VIEW_TYPES = {**IMAGE_TYPES, ".pdf": "application/pdf",
               ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".oga": "audio/ogg", ".m4a": "audio/mp4",
-              ".flac": "audio/flac", ".opus": "audio/ogg", ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
+              ".flac": "audio/flac", ".opus": "audio/ogg", ".aac": "audio/aac", ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
               ".mov": "video/quicktime"}
 MARKDOWN = {".md", ".markdown"}
 OFFICE = {".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp", ".rtf"}
@@ -429,12 +545,14 @@ def preview_text(f) -> dict:
     if kind == "document":
         if f.stat().st_size > MAX_ATTACH:          # R522: refused before it is read, not after
             raise Unsupported(f"larger than {MAX_ATTACH // 1_000_000} MB")
-        text = process(f.name, f.read_bytes())["text"]
+        res = process(f.name, f.read_bytes())
+        text, cut = res["text"], bool(res.get("cut"))      # R687: cut while it was extracted counts too
     else:
+        cut = False
         with open(f, "rb") as fh:                  # R522: only what the preview can show is read, not the whole file
             data = fh.read(PREVIEW_TEXT_MAX * 4 + 1)
-        text = _plain(data[:PREVIEW_TEXT_MAX * 4])
-    return {"kind": "markdown" if kind == "markdown" else "text", "text": text[:PREVIEW_TEXT_MAX], "cut": len(text) > PREVIEW_TEXT_MAX}
+        text = _plain(data[:PREVIEW_TEXT_MAX * 4]).removeprefix("\ufeff")   # R694: a BOM is not text
+    return {"kind": "markdown" if kind == "markdown" else "text", "text": text[:PREVIEW_TEXT_MAX], "cut": cut or len(text) > PREVIEW_TEXT_MAX}
 
 
 def _pdf_page_png(f, side: int):

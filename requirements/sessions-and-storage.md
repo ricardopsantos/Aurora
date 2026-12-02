@@ -207,7 +207,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   session unchanged; and opens `keys.enc` (Fernet, PBKDF2-SHA256 600 000 rounds, `keys.salt`) written by
   `aurora.keystore`, asking for the passphrase at most once. Environment variables win over the file, as in Python.
   The OS keyring and saving keys are not ported yet. YAML 1.1 words (`yes`, `on`) are strings here and booleans in
-  PyYAML; `config.yaml.example` parses the same. Tests: `cargo test -p aurora-storage` (a `keys.enc` fixture made by
+  PyYAML (the same since R498); `config.yaml.example` parses the same. Tests: `cargo test -p aurora-storage` (a `keys.enc` fixture made by
   Python's own code); `tests/test_rust_compat_r482.py` (config and sessions, Python as the oracle).
 
 - **R487 — The Rust core resumes a Python session (R20, R128, R170c, R248) (owner, 2026-11-26).**
@@ -232,7 +232,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   mid-turn, at a round boundary before the next request: it asks the current model for a summary (no tools, no system
   prompt) of everything older than `compact_keep_recent_tokens`, falls back to a clipped flatten when that fails, and
   logs the same `compact` record. The context limit is the model's entry in `remote_context_limits.json`, else the
-  provider's `context_limit:`, else 128 000; llama.cpp's live `/props` size is not read yet. Bad numbers in the config
+  provider's `context_limit:`, else 128 000; llama.cpp's live `/props` size is not read yet (read since R497; every fold is the core's since R706). Bad numbers in the config
   fall back to the defaults with Python's warning. Tests: `cargo test -p aurora-core compact`;
   `tests/test_rust_compact_r492.py` (fold before the prompt, failed summary, mid-turn fold: same requests, same record).
 
@@ -256,17 +256,165 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
 
 - **R503 — The nightly run compares both cores every night (review note N5) (owner, 2026-11-26).**
   `tools/nightly/` holds `aurora-nightly.sh` and a systemd user service and timer, 03:30 every night, catching up
-  after downtime. It pulls `aurora-2` (or tests a dirty tree as it is), builds, runs clippy, the Rust tests and the
+  after downtime. It pulls the checked-out branch (`aurora-2` then) (or tests a dirty tree as it is), builds, runs clippy, the Rust tests and the
   full Python suite, whose differential tests run the same fixtures through Python and Rust, then the live tests (R502)
   when `~/.config/aurora-nightly.env` turns them on. One log per night in `~/.cache/aurora-nightly`, kept for 30
   nights, ending `result: PASS|FAIL`; a failed night fails the unit. Test: `tests/test_nightly_r503.py` (the script runs
   each step, records a failing one, and exits non-zero; the timer is daily and persistent).
 
 - **R508 — Aurora 2.0: the Rust loop is the default (phase 7) (owner, 2026-11-26).**
-  `rustcore.wanted` is true unless `runtime.core: python` (or `AURORA_CORE=python`) asks for the Python loop. A turn
-  the Rust core cannot take (plan mode, pictures, no `aurora-rs`) runs on Python quietly; only a user who asked for
-  `core: rust` is told. `install.sh` builds `aurora-rs` (`cargo build --release`) when a Rust toolchain is there and
-  says that Aurora runs its Python loop when it is not. The test suite's turns run on the Rust loop by default
-  (direct loop calls too, R507), and the nightly's second run forces `AURORA_CORE=python`, so both loops stay tested
-  for the release that keeps Python's. Tests: `tests/test_rust_default_r508.py` (the default, the opt-out, the quiet
-  fallback, the told fallback); the whole suite on each core.
+  Every turn runs in `aurora-rs`, which `install.sh` builds (`cargo build --release`) or downloads. The Python loop it
+  replaced, the `core: python` opt-out and the fallback are gone (R700). Test: `tests/test_rust_default_r508.py`.
+- **R584 — Which core the turns run on is never a guess (owner, 2026-11-27).** The startup header of both front
+  ends and `/status` carry a `core` line: `rust · aurora-rs built <date time> · aurora-core/1 · <path>` (the build time, since the crates' own
+  version is a placeholder), or `none` with the install hint. It is a warning (yellow) when there is no `aurora-rs`, when
+  the binary found is a cargo debug build (several times slower; `./install.sh` builds the release one), when a
+  checkout's own build is older than a file under `crates/`, or when the retired `core: python` is still set (R700).
+  The nightly (N5) pulls the branch the checkout is on and builds `--release`, the binary `rustcore.binary()` picks
+  first. Tests: `tests/test_core_line_r584.py`, `tests/test_rust_default_r508.py`.
+
+## R698 - The model can search past chats
+
+- `session_search` and `session_read` (bundled extension, no approval, refused when not allowed) find and read past
+  chats. `runtime.session_recall`: `local` (default; only when every address of the live model's provider is on this
+  machine or the local network), `all`, `off` (the tools are not offered). An unknown value is `local`.
+- Ranking (`aurora/recall.py`): chats holding every word first; the user's words and the chat's title weigh 3, replies
+  1; rare words weigh more; a chat holding at least half the words is listed after, saying which are missing; a word of
+  4+ characters found nowhere is corrected by one edit and the answer says so; accents and case are ignored.
+- Never returned: the live chat, hidden web chats, tool output, thinking, notes and files put in front of a message,
+  bash-mode output, side questions, the bootstrap turn, what a forgetting `/clear` or a web retry dropped. Secrets are
+  masked before text is cut. Results say they are data, not instructions.
+- Both cores: Python passes the live chat and the permission to the Rust core's extension host in a 0600 file rewritten
+  before each turn; a missing or unreadable file refuses. `/search` (R161) is unchanged. Tests: `tests/test_recall_r698.py`,
+  `tests/test_rust_recall_r698.py`.
+
+## R700 - The Python agent loop is gone
+- **R700 — Turns run on the Rust core only (owner, 2026-12-01).** `agent.run_turn` and everything only it used are
+  removed, as are the fallback to it and `runtime.core` / `AURORA_CORE`: a leftover `python` value is ignored and
+  named in the `core` line. Without `aurora-rs` (or with one that cannot take the turn) the turn fails with the
+  reason and the install hint (headless: one line and exit 1), nothing runs and the prompt is not kept in the history; `install.sh` fails when it can
+  neither build nor download the core. The suite and the nightly run once. Earlier requirements that mention
+  both cores or `AURORA_CORE` describe the time before this one. Tests: `tests/test_rust_default_r508.py`,
+  `tests/test_core_line_r584.py`, `tests/test_nightly_r503.py`.
+
+## R701 - The core is behind an interface
+- **R701 — The core can be replaced and the screens know nothing of it (owner, 2026-12-01).** The engine, the front
+  ends and `service` reach the agent loop only through `turncore.TurnCore` (a `Protocol` like `Frontend`: `run_turn`, `describe`, `program`); only
+  `turncore.py` names the implementation, today `rustcore.py`. The core speaks to the user only through
+  `agent.AgentCallbacks` and imports no front end. With R394 (the web page uses `service` only) the layers are: screen,
+  `service`/`Frontend`, engine, `TurnCore`, core. Tests: `tests/test_turncore_r701.py` (a turn, `/status` and headless
+  on a core that is not Rust), `tests/test_architecture.py`.
+
+## R702 - The version that runs only on Rust is 3.0
+- **R702 — 1.x ran the Python loop, 2.x Rust with Python beside it, 3.x runs only on Rust (owner, 2026-12-01).**
+  `VERSION_BASELINE.json` says `3.0` from commit 818: the live version is `3.0.<commits since>`. Replaces R582's `2.0`.
+  The screens stay in Python behind their interfaces (R701). Test: `tests/test_version_scheme.py`.
+
+## R703 - A broken core cannot hold a turn
+- **R703 — A core that hangs or talks nonsense ends the turn (owner, 2026-12-01).** After a cancel, a core silent for
+  15 seconds is killed and the turn ends with a notice; time the user spends at a prompt does not count. This holds
+  also while the turn is still being sent. A line that is not a message ends the turn instead of being skipped. The
+  history is left as it was sent and the next turn starts a new core. Test: `tests/test_core_hang_r703.py`.
+
+## R704 - The approval rules are matched in Rust only
+- **R704 — One matcher decides what may run (owner, 2026-12-01).** Allow, deny and session rules are matched and
+  stored by the core only. Python keeps reading the two files, listing and pruning rules, and the words of the prompt
+  (`rule_scope`). An unreadable denylist refuses every gated call. Python's recorded answers stay as
+  `tests/fixtures/policy_r483.json`. Test: `tests/test_rust_policy_r483.py`, and every rule test through `tests/rules.py`.
+
+## R705 - Core messages have a size limit and none is skipped
+- **R705 — A message over 256 MiB, or one that cannot be read, ends the turn on either side (owner, 2026-12-01).** The
+  core reports an unreadable request, cancels the turn, sends `done` and exits; it used to ignore the line and could
+  wait for the lost answer for ever. Tests: `tests/test_core_hang_r703.py`, `crates/aurora-cli/src/coreserve.rs`.
+
+## R706 - The core does every compaction
+- **R706 — `/compact`, auto-compact before a prompt and the web page's compaction run in the core (owner, 2026-12-01).**
+  Python asks through `TurnCore.compact`; the core cuts, asks the model for the summary and splices; Python writes the
+  session. Without a core or a provider nothing is removed and the reason is shown. Esc stops it, with R703's limits.
+  Tests: `tests/test_compact_r654.py`, `tests/test_core.py`, `tests/test_rust_compact_r492.py`.
+
+## R707 - One secret scanner, the core's
+- **R707 — every secret scan is the core's: prompt, side question, `/commit` diff, past-chat search (owner, 2026-12-01).**
+  Python asks through `TurnCore.scan_secrets` and shows the question. If nothing can scan, the text is not sent.
+  Tests: `tests/test_rust_secrets_r484.py`.
+
+## R708 - The built-in tools run in the core only
+- **R708 — Python no longer has runners for the built-in tools (owner, 2026-12-01).** `aurora/tools.py` keeps the tool
+  list, approval and network checks and the shell runner that bash mode and skills use. The old runners are
+  `tests/pytools.py`, the reference the Rust tools are compared with. Tests: `tests/test_rust_tools_r489.py`.
+
+## R709 - Checkpoints after a crash; one provider contract
+- **R709 — a killed Aurora does not stop later checkpoints (owner, 2026-12-01).** A git lock older than ten minutes is
+  removed; a half-created checkpoint repository is completed. Tests: `tests/test_checkpoint_crash_r709.py`. The core and
+  the Python provider client read the same stream the same way. Tests: `tests/test_rust_provider_stream_r709.py`.
+
+## R710 - The last Python copies are gone
+- **R710 — the patch engine, the web path guard's checks and the approval diff exist in the core only (owner,
+  2026-12-01).** Python keeps the flag that it serves the web page. The old code is the tests' reference
+  (`tests/pypatch.py`, `pyguard.py`, `pypreview.py`). Tests: `tests/test_rust_web_r500.py`, `tests/test_rust_tools_r489.py`.
+
+## R711 - One secret contract
+- **R711 — a scan that failed is never a clean scan, and both scanners answer alike (owner, 2026-12-01).** An answer that
+  is not a list of matches inside the text, a scanner that hangs, or one interrupted by Ctrl+C is discarded with its
+  process (an answer left in the pipe was taken for the next text's). Token edges are ASCII, colour codes do not hide a
+  token, and a private key cut off before its END line is found. Tests: `tests/test_rust_secrets_r711.py`,
+  `tests/secret_corpus.py`.
+
+## R712 - The spend limit fails closed
+- **R712 — nothing goes on past a spend limit for want of a readable answer (owner, 2026-12-01).** The core stops unless
+  the answer is `ok` or `warn`. An unreadable `spend.json` stops under a daily limit and is never replaced; spending that
+  cannot be written still counts. `/ask`, `/compact`, `/commit` drafts and "explain" are refused over a limit, and they
+  and every compaction summary are counted. `aurora-rs -t` obeys `daily_budget_usd`. Contract:
+  `documents/CORE_PROTOCOL.md`. Tests: `tests/test_rust_budget_r712.py`.
+
+## R713 - Protocol conformance
+- **R713 — `aurora-core/1` has written states and failure rules, with a suite for each side (owner, 2026-12-01).** A
+  request without a text `op` is unreadable; a message the adapter does not know, or a question without its number, ends
+  the turn; a question ended by a cancel reports the turn as cancelled. Tests: `tests/test_rust_protocol_server_r713.py`,
+  `tests/test_rust_protocol_adapter_r713.py`.
+
+## R714 - What an extension can do to Aurora
+- **R714 — an extension host that hangs or floods cannot stop the core (owner, 2026-12-01).** Loading has 45 s, an
+  answer 16 MiB. The host has its own process group, killed whole, and ends with the process that started it. What
+  extensions can reach is written in `documents/EXTENSIONS.md`. Tests: `tests/test_rust_ext_boundary_r714.py`.
+
+## R715 - Failures halfway
+- **R715 — a failure halfway leaves the state before or after it (owner, 2026-12-01).** A record after a torn session
+  line is kept. `/rewind` stops when it cannot save the present, and tags it before moving. `/undo` forgets its record
+  only once the file is back. Tests: `tests/test_rust_crash_r715.py`.
+
+## R716 - Both provider clients under trouble
+- **R716 — the two clients give the same text, usage, failure and number of requests (owner, 2026-12-01).** Cut streams,
+  partial tool calls, 429, 4xx, 5xx, timeouts and cancel. Tests: `tests/test_rust_provider_contract_r716.py`.
+
+## R717 - Two headless modes
+- **R717 — `aurora -t` is the stable one; `aurora-rs -t` agrees in exit codes, report and safety (owner, 2026-12-01).**
+  What the model writes cannot drive the terminal in either. Tests: `tests/test_rust_headless_parity_r717.py`.
+
+## R718 - Storage owners
+- **R718 — each stored resource has one documented writer per operation (owner, 2026-12-01).**
+  `documents/ARCHITECTURE.md` §5. Tests: `tests/test_rust_crash_r715.py`.
+
+## R720 - Spending that was not reported, or not yet
+- **R720 — a reply without usage is estimated, and a request that would pass the limit is not started (owner,
+  2026-12-01; extends R712).** The check adds the next prompt at the cache price and side questions under way. Tests:
+  `tests/test_rust_spend_estimate_r720.py`.
+
+## R721 - The user's extensions are boxed and timed
+- **R721 — the user's extensions run in a host of their own, in the command sandbox where there is one (owner,
+  2026-12-01; extends R714).** `runtime.extension_sandbox: false` turns it off; the boxed host gets no provider keys.
+  A call has `runtime.extension_timeout` (600 s). A file that hangs while loading is skipped. The front ends never
+  import a user extension. Tests: `tests/test_rust_ext_sandbox_r721.py`.
+
+## R722 - The spreadsheet check imports nothing
+- **R722 — whether python3 has pandas and openpyxl is looked up, not imported (owner, 2026-12-01).** The core skips the
+  check under a front end, which sends its own system prompt. Tests: `tests/test_rust_startup_r722.py`.
+
+## R723 - An extension host starts when it is needed
+- **R723 — a host whose tools are known from an earlier start is started by the first call (owner, 2026-12-01; extends
+  R714).** Known means the same files, `runtime` settings, interpreter and version. A list with a warning, MCP servers, or
+  a user file that mentions `register` is asked for at every start. Tests: `tests/test_rust_startup_r722.py`.
+
+## R724 - httpx loads when a request needs it
+- **R724 — starting does not load httpx, and a plain-http probe of localhost or an IP address does without it (owner,
+  2026-12-01).** A proxy, https or a host name still uses it. Tests: `tests/test_rust_startup_r722.py`.

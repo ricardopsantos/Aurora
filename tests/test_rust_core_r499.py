@@ -66,20 +66,16 @@ def test_a_command_and_a_read_in_one_turn(aurora_rs, tmp_path):
     assert [_strip(r) for r in rs[2]] == [_strip(r) for r in py[2]]
 
 
-def test_plan_mode_or_missing_binary_falls_back_with_a_notice(aurora_rs, tmp_path):
+def test_a_missing_binary_fails_with_the_install_hint(tmp_path):
     model = _Model([_sse({"content": "hi"})])
     try:
-        home, work, cfg, env = _setup(tmp_path, model.url)
-        cfg.write_text(cfg.read_text() + "  core: rust\n")
+        _home, work, _cfg, env = _setup(tmp_path, model.url)
         env["AURORA_RS"] = str(tmp_path / "nope")
         p = _run([sys.executable, "-m", "aurora", "-t", "hello"], env, work)
     finally:
         model.close()
-    assert p.returncode == 0, p.stderr
-    assert "this turn runs on the Python core (aurora-rs not found" in p.stderr + p.stdout
-    assert json.dumps(model.requests[0]["messages"][-1]) == json.dumps({"role": "user", "content": "hello"})
-
-
+    assert p.returncode == 1 and "aurora-rs not found: ./install.sh installs it" in p.stderr
+    assert "Traceback" not in p.stderr and not model.requests      # R700: nothing ran
 
 
 class _FE:

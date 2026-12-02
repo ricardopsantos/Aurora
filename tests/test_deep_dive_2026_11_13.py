@@ -1,4 +1,5 @@
 """R447, R448 — web denylist coverage, secrets not inherited by commands (card 20261112-185835)."""
+from tests import pytools
 import pytest
 
 from aurora import tools
@@ -33,5 +34,5 @@ def test_r448_secret_names_are_stripped(monkeypatch):
 
 def test_r448_a_command_does_not_see_the_secret(monkeypatch, tmp_path):
     monkeypatch.setenv("MY_SECRET_TOKEN", "shh")
-    out = tools.run_command("echo \"[$MY_SECRET_TOKEN]\"", cwd=str(tmp_path))
+    out = pytools.run_command("echo \"[$MY_SECRET_TOKEN]\"", cwd=str(tmp_path))
     assert "shh" not in out and "[]" in out

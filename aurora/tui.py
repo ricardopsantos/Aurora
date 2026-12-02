@@ -1076,11 +1076,13 @@ class Tui:
         total = self._total_lines()
         if total <= self._SCROLLBACK_MAX_LINES:
             return 0
-        dropped = 0
+        dropped = lines_gone = 0
         # never drop the newest entry — think_chunk/append hold a reference to
         # it and keep writing into it
         while len(self._chat) > 1 and total > self._SCROLLBACK_KEEP_LINES:
             total -= self._entry_line_count(0)
+            if self._cache and self._cache[0] is not None:
+                lines_gone += self._cache[0][1]          # rendered lines, what _scroll_y counts
             del self._chat[0]
             if self._cache:
                 del self._cache[0]
@@ -1093,6 +1095,11 @@ class Tui:
             self._nlines = 0
             self._dirty_from = None
             self._sel = self._sel_frozen = self._sel_anchor = None
+            # R697: click handlers close over their entry's index, and a held
+            # scroll position is a line number: both shift with the entries
+            for j in range(len(self._cache)):
+                self._cache[j] = None
+            self._scroll_y = max(0, self._scroll_y - lines_gone)
         return dropped
 
     def append(self, s: str) -> None:
@@ -1238,6 +1245,8 @@ class Tui:
             self._text_cache = None
             self._offsets = []
             self._nlines = 0
+            self._sel = self._sel_frozen = self._sel_anchor = None   # R697: its text is gone
+            self._follow, self._scroll_y = True, 0
         try:
             self.app.invalidate()
         except Exception:
@@ -1521,6 +1530,14 @@ class Tui:
             # neighbouring string entry — rendered like ordinary chat text
             return _linkify_fragments(
                 _merge_char_runs(ANSI(item["text"]).__pt_formatted_text__()))
+        if isinstance(item, dict) and item.get("kind") == "queued":       # R640
+            if item["done"]:
+                return [("class:think.header", "  (queued line)"), ("", "\n")]
+            return [("class:think.header", "  (queued as the next prompt — "),
+                    ("class:think.header underline",
+                     "click here, or Ctrl+G, injects into the running turn instead",
+                     self._queued_click(item)),
+                    ("class:think.header", ")"), ("", "\n")]
         import time
         secs = int(item["dt"] if item["done"]
                    else time.monotonic() - item.get("t0", time.monotonic()))
@@ -1796,7 +1813,7 @@ class Tui:
         # gives follow-the-tail; anchoring to _scroll_y holds a scroll spot.
         # Offsets by the bottom-anchor padding (0 once the pane is full).
         return Point(0, self._pad()
-                     + (self._nlines if self._follow else self._scroll_y))
+                     + (self._nlines if self._follow else min(self._scroll_y, self._nlines)))
 
     def set_phase(self, phase: str) -> None:
         if phase != self._phase:
@@ -1847,6 +1864,17 @@ class Tui:
                 if self.fe.cancel_event.is_set():
                     return on_cancel()
 
+    def _drop_stale_answers(self) -> None:
+        """R657: a second Enter, digit, click or Esc lands before the worker
+        has closed the menu and puts a second answer in the queue; the NEXT
+        question (an approval, say) then took it as its own. Caller holds the
+        input line, so whatever is queued now answers nothing on screen."""
+        while True:
+            try:
+                self._answers.get_nowait()
+            except queue.Empty:
+                return
+
     def ask(self, prompt: str = "", secret: bool = False) -> str:
         # The UI (event-loop) thread is the one that DELIVERS answers, so an
         # ask() from it (e.g. via the builtins.input monkeypatch) can never
@@ -1873,7 +1901,8 @@ class Tui:
                 q += " "
             # preserve any draft the user was typing before the challenge took
             # over the input line; restore it after the challenge is answered
-            self._saved_draft = self.input.document.text
+            self._drop_stale_answers()
+            self._saved_draft = self.input.document.text or self._take_menu_draft()
             self._question, self._secret = q, secret
             self.input.buffer.reset()
             self.app.invalidate()
@@ -1902,6 +1931,13 @@ class Tui:
                 self.app.invalidate()
             finally:
                 self._prompt_lock.release()
+
+    def _take_menu_draft(self) -> str:
+        """R697: the draft a UI confirm (`_open_ui_menu`) is holding. A question
+        that takes the input line over owns it from here, so the confirm can
+        neither lose it nor put it into the question's answer."""
+        draft, self._menu_draft = getattr(self, "_menu_draft", ""), ""
+        return draft
 
     def _acquire_input_line(self) -> None:
         """R253: take the single-slot input line (see `_prompt_lock`).
@@ -1963,10 +1999,11 @@ class Tui:
             if self._menu_on_select is not None:
                 self._menu_on_select = None
                 self.append(dim("· pending confirm dismissed — answer this first\n"))
+            self._drop_stale_answers()
             self._menu_prompt, self._menu_options = prompt, options
             self._menu_index = default_index or 0
             if hasattr(self, "input"):    # a stale draft must not bleed under the menu
-                self._saved_draft = self.input.document.text
+                self._saved_draft = self.input.document.text or self._take_menu_draft()
                 self.input.buffer.reset()
             self.app.invalidate()
             # R252: a cancel confirmed earlier in this same turn must not
@@ -2111,6 +2148,10 @@ class Tui:
         cursor)."""
         def handler(mouse_event):
             if mouse_event.event_type != MouseEventType.MOUSE_UP:
+                return
+            # R697: a menu on screen may be one the worker is blocked on
+            # (an approval); replacing it leaves that worker with no menu
+            if self._menu_options is not None:
                 return
             sel = self._input_sel_text()
             if not sel and self._sel_frozen is not None:
@@ -2380,6 +2421,10 @@ class Tui:
                             "cancels that turn.)\n"))
             self._inbox.put(line)
             return
+        if line.startswith("!"):      # R697: a shell line, never a message for the model
+            self._note_if_side_busy()
+            self._side_inbox.put(("bash", line[1:]))
+            return
         # R348: Ctrl+Enter (or Ctrl+Space) puts a mid-turn line straight into
         # the running turn — the model reads it with the next tool result.
         # Plain Enter queues it as the next prompt; `/ask <text>` is the side
@@ -2389,9 +2434,48 @@ class Tui:
             self.append(dim("  (injected — the model reads it with the next tool "
                             "result)\n"))
             return
-        self.append(dim("  (queued as the next prompt — Ctrl+Enter or Ctrl+Space "
-                        "injects into the running turn instead)\n"))
         self._inbox.put(line)
+        self._append_queued_hint(line)
+
+    def _append_queued_hint(self, line: str) -> None:
+        """R640: the "queued" note under a line, clickable to inject it."""
+        with self._lock:
+            self._chat.append({"kind": "queued", "line": line, "done": False})
+            self._cache.append(None)
+            self._line_counts.append(None)
+            self._dirty(len(self._chat) - 1)
+            self._evict_locked()
+        self.app.invalidate()
+
+    def _queued_click(self, entry: dict):
+        def handler(mouse_event):
+            if mouse_event.event_type != MouseEventType.MOUSE_UP:
+                return NotImplemented
+            if entry["done"]:
+                return None
+            moved = False
+            if self._busy:
+                with self._inbox.mutex:         # only this line, wherever it is in the queue
+                    try:
+                        self._inbox.queue.remove(entry["line"])
+                        moved = True
+                    except ValueError:
+                        pass
+            with self._lock:
+                entry["done"] = True
+                for i in range(len(self._chat) - 1, -1, -1):
+                    if self._chat[i] is entry:
+                        self._dirty(i)
+                        break
+            if moved:
+                self.engine.add_steer(entry["line"])
+                self.append_side(dim("  (injected — the model reads it with the next "
+                                     "tool result)\n"))
+            else:
+                self.append_side(dim("  (nothing to inject — that line is no longer queued)\n"))
+            self.app.invalidate()
+            return None
+        return handler
 
     # R253 removed `_note_if_busy()`. It printed one generic
     # "(queued — still running previous command)" for every line submitted
@@ -2603,7 +2687,7 @@ class Tui:
         is quoted (so `cd "some dir"`/`cd 'some dir'`, typed the
         traditionally-quoted way, still resolves to `some dir` and not the
         literal quote characters)."""
-        if any(op in cmd for op in ("&&", "||", ";", "|")):
+        if any(op in cmd.strip() for op in ("&", ";", "|", "<", ">", "\n")):    # R658: any of these is for bash
             return None
         stripped = cmd.strip()
         if stripped != "cd" and not stripped.startswith("cd "):
@@ -2723,11 +2807,11 @@ class Tui:
             if path.stat().st_size > _NANO_MAX_BYTES:
                 print(f"nano: file too large (> {_NANO_MAX_BYTES // 1_000_000}MB): {path}")
                 return
-            text = path.read_text(encoding="utf-8")
+            text, crlf = tools._read_for_edit(path)      # R697: a CRLF file stays CRLF
         except (OSError, UnicodeDecodeError) as e:
             print(f"nano: can't open {path}: {e}")
             return
-        self._editor = {"path": path, "original": text}
+        self._editor = {"path": path, "original": text, "crlf": crlf}
         self._editor_area.buffer.document = Document(text, 0)
         self._nano_dirty_cache = False        # just loaded — known clean
         if self._ui_thread is not None and threading.current_thread() is not self._ui_thread:
@@ -2761,7 +2845,8 @@ class Tui:
             # truncated on a crash/ENOSPC exactly as it did there, and swaps
             # an edited symlink for a regular file. R241 hardened the model's
             # three write paths and missed the human's one.
-            write_text_preserving(self._editor["path"], text)
+            write_text_preserving(self._editor["path"], tools._restore_newlines(
+                text, self._editor.get("crlf", False)))
         except OSError as e:
             print(f"nano: can't save {self._editor['path']}: {e}")
             return False
@@ -3020,7 +3105,8 @@ class Tui:
 
     def _resolve_cancel_menu(self, key: str, app_exit=None) -> None:
         if key == "cancel":
-            self.fe.cancel_event.set()
+            if self._busy:      # R697: it ended meanwhile; a late set would cancel the NEXT line
+                self.fe.cancel_event.set()
         elif key == "side":               # R254i — the side turn only
             self._side_cancel.set()
         elif key == "quit" and app_exit is not None:
@@ -3361,6 +3447,13 @@ class Tui:
             else:
                 self._route_submitted_line(line)
 
+        def _line_text() -> str:
+            # R697: `\\n` is a newline in a prompt; in a shell command, an
+            # answer or a secret it is part of what was typed
+            text = self.input.buffer.text
+            raw = self._bash_mode or self._question is not None or self._secret
+            return text if raw else ui._expand_newlines(text)
+
         @kb.add("enter", filter=_no_editor)
         def _(event):
             if self._menu_options is not None:     # select()-mode menu
@@ -3385,15 +3478,17 @@ class Tui:
                     buf.text = "/" + name + " "
                     buf.cursor_position = len(buf.text)
                 return
-            if self.engine.multiline:
+            if self.engine.multiline and self._question is None:     # R697: Enter answers a question
                 buf.insert_text("\n")
                 return
-            _submit(event, ui._expand_newlines(buf.text))
+            _submit(event, _line_text())
 
-        # R348: force the line into the running turn. Ctrl+Space reaches every
-        # terminal; Ctrl+Enter only those that report it (kitty, WezTerm,
+        # R348, R640: force the line into the running turn. Ctrl+G reaches every
+        # terminal; macOS takes Ctrl+Space (input sources) and Option+Space
+        # (a no-break space); Ctrl+Enter only those that report it (kitty, WezTerm,
         # iTerm2/xterm with modified-key reporting on) — the rest send a plain
         # Enter, which cannot be told apart.
+        @kb.add("c-g", filter=_no_editor & _no_menu)
         @kb.add(Keys.ControlAt, filter=_no_editor & _no_menu)
         @kb.add(_CTRL_ENTER_KEY, filter=_no_editor & _no_menu)
         def _(event):
@@ -3407,7 +3502,7 @@ class Tui:
             # Alt+Enter submits when in multiline mode; ignore otherwise
             if not self.engine.multiline:
                 return
-            _submit(event, ui._expand_newlines(self.input.buffer.text))
+            _submit(event, _line_text())
 
         @kb.add("escape", "m", filter=_no_editor)
         def _(event):
@@ -3417,7 +3512,8 @@ class Tui:
         @kb.add("space", filter=_no_editor & _no_menu)
         def _(event):
             buf = self.input.buffer
-            if ui._expand_typed_newline(buf):
+            if (not self._bash_mode and self._question is None and not self._secret
+                    and ui._expand_typed_newline(buf)):
                 return
             buf.insert_text(" ")
 
@@ -3900,7 +3996,7 @@ class Tui:
         self.app.timeoutlen = 0.05
 
     # ── worker: the session thread (all command/turn code runs here) ─────
-    def _worker(self):
+    def _worker_startup(self):
         engine, fe = self.engine, self.fe
         health = self._banner()
         ui._offer_model_picker(engine, fe, health)
@@ -3920,6 +4016,16 @@ class Tui:
                                  sync=True)
                 self._busy, self._phase = False, ""
                 self._esc_armed = None
+
+    def _worker(self):
+        engine, fe = self.engine, self.fe
+        try:
+            self._worker_startup()
+        except BaseException as e:       # R658: a failed header or bootstrap must not leave a dead input line
+            print(f"\n{RED}✗ {e.__class__.__name__}: {e}{RESET}")
+        finally:
+            self._busy, self._phase = False, ""
+            self._esc_armed = None
 
         import time
         while True:
@@ -4275,9 +4381,10 @@ class Tui:
         mark = f"{GREEN}✔{RESET}" if h["ok"] else f"{RED}✘{RESET}"
         cols = self._cols()
         info_lines = [f"{CYAN}{BOLD}Aurora{RESET} {dim(version)}",
-                      f"  model    {BOLD}{engine.current.get('model')}{RESET}  "
+                      f"  model    {BOLD}{engine.current.get('model') or '(none)'}{RESET}  "
                       f"{mark} {dim(h['detail'])}",
                       *ui.diagnosis_lines(engine, h),
+                      ui.core_line(engine),                           # R584
                       f"  cwd      {_ellipsize_middle(os.getcwd(), cols - 11)}",
                       f"  session  {engine.session.id}"
                       + (dim(f"  ({len(engine.messages)} messages resumed)")

@@ -3,6 +3,7 @@
 network, no npm — the "server" is tests/fixtures/fake_mcp_server.py, a real
 subprocess speaking the actual protocol, not a mock."""
 
+from tests import pytools
 import sys
 import textwrap
 import time
@@ -224,7 +225,7 @@ def test_mcp_server_raises_on_a_json_rpc_error():
     # failure, distinct from an application-level tool error (isError:
     # true inside a successful response, covered by the "echo" tool below
     # via call_tool's own text join) — MCPServerError propagates so
-    # tools.run_tool's existing generic exception handler (R42: "a raising
+    # pytools.run_tool's existing generic exception handler (R42: "a raising
     # tool must not kill the turn") is what turns it into a result string,
     # exactly as it does for every other tool.
     server = mcp.MCPServer("fake", sys.executable, [_FAKE_SERVER])
@@ -238,12 +239,12 @@ def test_mcp_server_raises_on_a_json_rpc_error():
 def test_run_tool_converts_an_mcp_error_into_a_result_string():
     manager = mcp.MCPManager([{"name": "fake", "command": sys.executable,
                               "args": [_FAKE_SERVER]}])
-    tools.set_extensions(manager.specs(), manager.runners())
+    pytools.set_extensions(manager.specs(), manager.runners())
     manager.close_all()   # server process is gone — the next call must fail
     try:
-        out = tools.run_tool("mcp_fake_echo", {"text": "hi"})
+        out = pytools.run_tool("mcp_fake_echo", {"text": "hi"})
     finally:
-        tools.set_extensions([], {})
+        pytools.set_extensions([], {})
     assert "tool error" in out
 
 
@@ -763,13 +764,13 @@ def test_engine_wires_mcp_tools_into_tools_specs(tmp_path, monkeypatch):
     try:
         assert not e.extension_warnings
         assert e._mcp_manager is not None
-        names = [s["name"] for s in tools.specs()]
+        names = [s["name"] for s in pytools.specs()]
         assert "mcp_fake_echo" in names
-        assert tools.run_tool("mcp_fake_echo", {"text": "yo"}) == "echo: yo"
+        assert pytools.run_tool("mcp_fake_echo", {"text": "yo"}) == "echo: yo"
     finally:
         if e._mcp_manager:
             e._mcp_manager.close_all()
-        tools.set_extensions([], {})   # don't leak into later tests
+        pytools.set_extensions([], {})   # don't leak into later tests
 
 
 def test_engine_without_mcp_servers_has_no_manager(tmp_path, monkeypatch):
@@ -915,7 +916,9 @@ def test_lint_check_always_bundled_by_default(tmp_path, monkeypatch, capsys):
         # R136 added a second always-bundled extension (refresh_model_prices);
         # R157 moved web_search + web_fetch out of the engine into
         # extensions_bundled/web_extension.py, so they are bundled tools now too
-        assert "4 extension tools loaded" in out
+        # R698 added session_search and session_read
+        assert "6 extension tools loaded" in out
+        assert "session_search" in out and "session_read" in out
         assert "web_search" in out and "web_fetch" in out
     finally:
         tools.set_extensions([], {})

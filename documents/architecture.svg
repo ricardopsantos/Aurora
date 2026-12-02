@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1010" role="img" aria-label="Aurora layers: Python screens, two interfaces to the Python engine, the TurnCore interface, and the Rust core in its own process" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#475569"/></marker></defs>
+<rect width="1080" height="1010" fill="#ffffff"/>
+<rect x="20" y="20" width="810" height="570" rx="10" fill="#f1f5f9"/>
+<text x="38" y="44" font-size="13" font-weight="600" fill="#475569" text-anchor="start">Python process</text>
+<rect x="20" y="650" width="810" height="340" rx="10" fill="#fff4e6"/>
+<text x="38" y="674" font-size="13" font-weight="600" fill="#9a3412" text-anchor="start">Rust: aurora-rs --core</text>
+<rect x="40" y="60" width="182" height="64" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="131.0" y="88.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">tui.py</text>
+<text x="131.0" y="106.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">full-screen terminal</text>
+<rect x="236" y="60" width="182" height="64" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="327.0" y="88.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">ui.py</text>
+<text x="327.0" y="106.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">classic REPL</text>
+<rect x="432" y="60" width="182" height="64" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="523.0" y="88.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">headless.py</text>
+<text x="523.0" y="106.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">aurora -t</text>
+<rect x="628" y="60" width="182" height="64" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="719.0" y="88.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">web/</text>
+<text x="719.0" y="106.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">Aurora Lite page</text>
+<rect x="40" y="190" width="378" height="62" rx="6" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="229.0" y="217.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">frontend.py: Frontend</text>
+<text x="229.0" y="235.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">what the engine may ask of a screen</text>
+<rect x="628" y="190" width="182" height="62" rx="6" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="719.0" y="217.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">service.py</text>
+<text x="719.0" y="235.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">the web page's only way in</text>
+<rect x="40" y="320" width="770" height="66" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="425.0" y="349.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">engine.py: Engine</text>
+<text x="425.0" y="367.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">history, sessions, prompts, budgets, costs, side requests</text>
+<rect x="40" y="434" width="770" height="56" rx="6" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="425.0" y="458.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">turncore.py: TurnCore</text>
+<text x="425.0" y="476.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">run_turn · compact · scan_secrets · describe · program; the only file that picks the core</text>
+<rect x="40" y="528" width="770" height="46" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="425.0" y="556.0" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">rustcore.py: adapter that starts and drives aurora-rs</text>
+<text x="239" y="172" font-size="12" font-weight="400" fill="#334155" text-anchor="start">all four implement it</text>
+<path d="M229 320L229 254" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="239" y="291" font-size="12" font-weight="400" fill="#334155" text-anchor="start">calls back: text, approvals, questions</text>
+<path d="M131 124V144" stroke="#475569" stroke-width="1.5" fill="none"/>
+<path d="M327 124V144" stroke="#475569" stroke-width="1.5" fill="none"/>
+<path d="M523 124V144" stroke="#475569" stroke-width="1.5" fill="none"/>
+<path d="M660 124V144" stroke="#475569" stroke-width="1.5" fill="none"/>
+<path d="M131 144H660" stroke="#475569" stroke-width="1.5" fill="none"/>
+<path d="M229 144V188" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M523 144V318" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="533" y="240" font-size="12" font-weight="400" fill="#334155" text-anchor="start">all send turns</text>
+<path d="M719 124L719 188" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="727" y="160" font-size="12" font-weight="400" fill="#334155" text-anchor="start">reads and edits</text>
+<path d="M719 252L719 318" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="727" y="290" font-size="12" font-weight="400" fill="#334155" text-anchor="start">finds modules</text>
+<path d="M425 386L425 432" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="435" y="414" font-size="12" font-weight="400" fill="#334155" text-anchor="start">turns, compactions, secret scans</text>
+<path d="M425 490L425 526" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="435" y="513" font-size="12" font-weight="400" fill="#334155" text-anchor="start">implemented by</text>
+<path d="M425 574L425 690" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="437" y="624" font-size="12" font-weight="400" fill="#334155" text-anchor="start">aurora-core/1: JSON lines on stdin and stdout; scans: aurora-rs --secrets-scan</text>
+<path d="M20 640H830" stroke="#c2410c" stroke-width="1.2" stroke-dasharray="6 5"/>
+<rect x="40" y="692" width="770" height="56" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="425.0" y="716.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-cli</text>
+<text x="425.0" y="734.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">the aurora-rs program: serves the protocol, wires the crates together</text>
+<rect x="40" y="800" width="236" height="84" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="158.0" y="830.0" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-providers</text>
+<text x="158.0" y="848.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">model requests and</text>
+<text x="158.0" y="865.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">streaming</text>
+<rect x="307" y="800" width="236" height="84" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="425.0" y="830.0" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-core</text>
+<text x="425.0" y="848.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">the agent loop, secret scan,</text>
+<text x="425.0" y="865.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">compaction, the contracts</text>
+<rect x="574" y="800" width="236" height="84" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="692.0" y="830.0" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-tools</text>
+<text x="692.0" y="848.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">built-in tools, patch, sandbox,</text>
+<text x="692.0" y="865.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">path guard, jobs</text>
+<rect x="307" y="924" width="503" height="50" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.2"/>
+<text x="558.5" y="945.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">aurora-storage</text>
+<text x="558.5" y="963.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">config, keys, approval rules, checkpoints</text>
+<path d="M158 748L158 798" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M425 748L425 798" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M692 748L692 798" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="435" y="778" font-size="12" font-weight="400" fill="#334155" text-anchor="start">uses</text>
+<path d="M276 842L305 842" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M574 842L545 842" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M425 924L425 886" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M692 884L692 922" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<text x="950" y="44" font-size="13" font-weight="600" fill="#475569" text-anchor="middle">Outside</text>
+<rect x="870" y="320" width="180" height="66" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="960.0" y="341.0" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">AURORA_HOME</text>
+<text x="960.0" y="359.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">sessions, state, keys,</text>
+<text x="960.0" y="376.0" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">rules, checkpoints</text>
+<rect x="870" y="700" width="180" height="56" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="960.0" y="724.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">aurora.exthost</text>
+<text x="960.0" y="742.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">Python extensions, MCP</text>
+<rect x="870" y="842" width="180" height="56" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<text x="960.0" y="866.5" font-size="14" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace">model server</text>
+<text x="960.0" y="884.5" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">OpenAI-compatible API</text>
+<path d="M810 353H868" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="839" y="345" font-size="11" font-weight="400" fill="#334155" text-anchor="middle">writes</text>
+<path d="M810 820H840V728H868" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="848" y="790" font-size="11" font-weight="400" fill="#334155" text-anchor="start">aurora-ext/1</text>
+<path d="M158 884V905H840V870H868" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="290" y="899" font-size="11" font-weight="400" fill="#334155" text-anchor="end">HTTP</text>
+<path d="M810 949H960V900" fill="none" stroke="none"/>
+<path d="M810 949H1065V353H1052" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="935" y="942" font-size="11" font-weight="400" fill="#334155" text-anchor="middle">reads and writes</text>
+<rect x="870" y="190" width="18" height="18" rx="4" fill="#e0ecff" stroke="#2563eb" stroke-width="2"/>
+<text x="896" y="204" font-size="12" font-weight="400" fill="#334155" text-anchor="start">interface</text>
+</svg>

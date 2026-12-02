@@ -1,7 +1,7 @@
 //! File tools (Python `read_file`, `list_dir`, `write_file`, `edit_file`).
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -33,19 +33,21 @@ fn lossy(bytes: &[u8]) -> String {
 fn tail_lines(p: &Path, n: usize) -> std::io::Result<(Vec<String>, usize)> {
     let mut f = fs::File::open(p)?;
     let size = f.metadata()?.len();
-    let mut buf: Vec<u8> = Vec::new();
+    let mut blocks: Vec<Vec<u8>> = Vec::new();      // last block first
+    let mut newlines = 0usize;
     let mut pos = size;
     let block = 1u64 << 16;
     // read backwards until n+1 newlines are in hand (or the start is reached)
-    while pos > 0 && buf.iter().filter(|&&b| b == b'\n').count() <= n {
+    while pos > 0 && newlines <= n {
         let step = block.min(pos);
         pos -= step;
         f.seek(SeekFrom::Start(pos))?;
         let mut chunk = vec![0u8; step as usize];
         f.read_exact(&mut chunk)?;
-        chunk.extend_from_slice(&buf);
-        buf = chunk;
+        newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+        blocks.push(chunk);
     }
+    let buf: Vec<u8> = blocks.into_iter().rev().flatten().collect();
     let text = lossy(&buf);
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     if pos > 0 && !lines.is_empty() {
@@ -162,18 +164,55 @@ pub fn list_dir(path: &str) -> String {
 
 /// Write keeping an existing file's permission bits (Python
 /// `write_text_preserving`), via a sibling temp file and a rename.
+/// Through a symlink to its target; an existing file keeps its inode (hard links, a bind-mounted file, owner, xattrs: R322);
+/// a new one is written beside its place and renamed in.
 fn write_preserving(p: &Path, text: &str) -> std::io::Result<()> {
-    let mode = fs::metadata(p).ok().map(|m| m.permissions().mode());
+    let real = fs::canonicalize(p).unwrap_or_else(|_| match fs::read_link(p) {
+        Ok(l) if l.is_absolute() => l,      // a dangling link: create what it points to
+        Ok(l) => p.parent().unwrap_or(Path::new(".")).join(l),
+        Err(_) => p.to_path_buf(),
+    });
+    let p = real.as_path();
+    if p.is_file() {
+        return rewrite_in_place(p, text.as_bytes());
+    }
+    if p.is_dir() {
+        return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+    }
     let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, text)?;
-    if let Some(m) = mode {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(m))?;
+    // an ordinary new file's mode (0666 less the umask); tempfile removes it if anything below fails
+    let mut tmp = tempfile::Builder::new().prefix(".aurora-").suffix(".tmp").permissions(fs::Permissions::from_mode(0o666)).tempfile_in(dir)?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(p).map_err(|e| e.error)?;
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
     }
-    fs::rename(&tmp, p).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
+    Ok(())
+}
+
+/// Python `_rewrite_in_place`: space reserved first (a full disk fails before anything is touched), the old bytes put back if the write fails.
+fn rewrite_in_place(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::OpenOptions::new().read(true).write(true).open(p)?;
+    let mut old = Vec::new();
+    f.read_to_end(&mut old)?;
+    #[cfg(target_os = "linux")]
+    if !data.is_empty() {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for writing for the whole call.
+        if unsafe { libc::posix_fallocate(f.as_raw_fd(), 0, data.len() as libc::off_t) } == libc::ENOSPC {
+            let _ = f.set_len(old.len() as u64);
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+    }
+    let put = |f: &mut fs::File, bytes: &[u8]| -> std::io::Result<()> {
+        f.seek(SeekFrom::Start(0))?;
+        f.set_len(0)?;
+        f.write_all(bytes)
+    };
+    put(&mut f, data).and_then(|()| f.sync_all()).inspect_err(|_| {
+        let _ = put(&mut f, &old);
     })
 }
 
@@ -196,6 +235,9 @@ pub fn edit_file(path: &str, old: &str, new: &str, replace_all: bool) -> String 
     // R269: a uniformly-CRLF file is edited in LF form and converted back
     let crlf = raw.contains("\r\n") && raw.matches('\n').count() == raw.matches("\r\n").count();
     let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+    // R636: the model may quote a CRLF file as it is: its anchors are put in the same LF form
+    let (old, new) = if crlf { (old.replace("\r\n", "\n"), new.replace("\r\n", "\n")) } else { (old.to_string(), new.to_string()) };
+    let (old, new) = (old.as_str(), new.as_str());
     let n = text.matches(old).count();
     if n == 0 {
         if let Some(fixed) = crate::patch::whitespace_edit(&text, old, new) {
@@ -456,5 +498,52 @@ mod tests {
         assert!(edit_file(&p, "x", "y", false).contains("appears 3 times"));
         assert_eq!(edit_file(&p, "x", "y", true), format!("[edited {p} — 3 occurrences]"));
         assert!(edit_file(&p, "zzz", "y", false).starts_with("[error: `old` text not found"));
+    }
+}
+
+#[cfg(test)]
+mod r636 {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_write_keeps_the_link_the_inode_and_the_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, link, hard) = (d.path().join("real.sh"), d.path().join("link"), d.path().join("hard"));
+        fs::write(&real, "old").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::hard_link(&real, &hard).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ino = fs::metadata(&real).unwrap().ino();
+        assert!(write_file(link.to_str().unwrap(), "n").starts_with("[wrote"));
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let m = fs::metadata(&real).unwrap();
+        assert_eq!((m.ino(), m.permissions().mode() & 0o777), (ino, 0o755));
+        assert_eq!(fs::read_to_string(&hard).unwrap(), "n");
+        let dangling = d.path().join("dangling");
+        std::os::unix::fs::symlink("made.txt", &dangling).unwrap();
+        write_file(dangling.to_str().unwrap(), "x");
+        assert_eq!(fs::read_to_string(d.path().join("made.txt")).unwrap(), "x");
+        assert!(write_file(d.path().to_str().unwrap(), "x").starts_with("[error"));
+        let left: Vec<_> = fs::read_dir(d.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn a_crlf_anchor_matches_a_crlf_file() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("w.txt");
+        fs::write(&f, "a\r\nb\r\n").unwrap();
+        assert!(edit_file(f.to_str().unwrap(), "a\r\nb", "c\r\nd", false).starts_with("[edited"));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "c\r\nd\r\n");
+    }
+
+    #[test]
+    fn a_long_tail_is_the_last_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("log");
+        fs::write(&f, (0..60_000).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        let (l, _) = tail_lines(&f, 30_000).unwrap();
+        assert_eq!((l.len(), l[0].as_str(), l[29_999].as_str()), (30_000, "line 30000\n", "line 59999\n"));
     }
 }

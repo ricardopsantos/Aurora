@@ -17,7 +17,7 @@ The full command reference behind the quick list in the [README](../README.md).
 | `/ask <text>` | While a turn is running, ask a quick side question. It's answered at once with one call without tools, and isn't added to the history. When idle, it's an ordinary prompt. |
 | `/cost` | Turns, tokens and estimated $ per model across every session on this machine. It reads the session logs, so it covers old sessions too. Treat it as an upper bound, not an invoice. You can also click the `$…` price on the status bar. For one session, use `/context <id>`. |
 | `/context [all] [<id>]` | The cost tree: this session as turns, each with its thinking, prompt and completion tokens, tool calls and $, plus approvals, `/compact` folds and model switches where they happened. Shows the last 20 turns unless you add `all`; give a session id to read a past one. A session that used more than one model also gets the per-model breakdown from `/cost`. You can also click the `ctx` gauge on the status bar. |
-| `/cache on\|off` | Prompt caching (on by default, saved). Marks the system prompt as cacheable so the bootstrap preamble isn't billed again on every tool step. Used for remote models; the local model is left alone because llama.cpp caches its own prefix. `/cost` shows the hits. |
+| `/cache on\|off` | Prompt caching (on by default, saved). Puts Anthropic's cache marker on the system prompt once it is 4 KiB or more (the least Anthropic caches; Aurora's own prompt is shorter, see FEATURES.md, "Saving tokens"). Backends that cache on their own don't need it. Used for remote models; the local model is left alone because llama.cpp caches its own prefix. `/cost` shows the hits. |
 | `/autocompact on\|off\|<pct>\|keep=<tokens>` | On by default, saved. Folds older history into a summary once the context passes the threshold. It checks between rounds of a running turn and at the end of each turn, and keeps recent turns as they are. (`/compact` folds everything, whenever you ask.) A number sets the threshold percent and `keep=<tokens>` sets how much recent history stays; both are saved. Aurora refuses out-of-range values (`0` would fold every turn; over `100` would never fold) and corrects a bad value in `config.yaml` with a warning. |
 | `/fallback on\|off` | Off by default, saved. If a provider fails hard, Aurora retries the same turn on the next configured model that has a key, in the same order as the picker. |
 | `/auto-approve on\|off` | Run tool calls without asking. The denylist still blocks. Works mid-turn. |
@@ -44,6 +44,7 @@ The full command reference behind the quick list in the [README](../README.md).
 | `/try <task>` | Run the task in a throwaway git worktree (a copy of HEAD plus your uncommitted changes), then apply, discard or keep its diff. |
 | `/denylist` | Review the tool calls that are always denied (set with "Always DENY" at the approval prompt). They are never asked again and no allow rule overrides them. |
 | `/resume` · `/export [id]` | Pick a past session · save the current session as Markdown, or a past one by its id or a prefix (no `/resume` needed). |
+| `/sessions [N]` | List the last N past sessions (20 by default): id, last-active time and first prompt. The current one is marked. |
 | `/search <text>` | Search every session log on this machine, ignoring case. One hit per session, newest first; pick a number to resume it. |
 | `/skills` · `/name args` | List or run skills (from `skills/` or `AURORA_HOME/skills/`). |
 | `/extensions` | List the loaded extension tools (bundled and your own in `AURORA_HOME/extensions/`) and how to add one. The startup banner shows the count. |
@@ -59,11 +60,12 @@ Line 1 of the status bar shows:
 
 - the model (click it to open `/model`);
 - the context used, the limit and the percentage, with a live
-  `(+~N draft)` estimate for the text you're typing (click the `ctx` gauge
+  `draft N tok` estimate for the text you're typing (click the `ctx` gauge
   for the `/context` cost tree);
 - the average generation speed (`NN t/s`), once Aurora has measured at least
   a second of streaming;
 - the mode, `prompt mode` or `bash mode`;
+- `⚠ auto-approve ON` and `✎ plan mode` while those are on;
 - a `copy` button. It opens a picker with the last turn (prompt, thinking,
   response), the whole session (questions and answers, no thinking), the
   session id, and the current selection when there is one.
@@ -87,8 +89,8 @@ counts as a new first press.
 
 | State | 1st Esc | 2nd Esc (within 2s) |
 |---|---|---|
-| Busy (thinking or working, or a bash-mode command running) | Arms; the status bar shows `Esc again to ask!` | Opens "Cancel this?". `Yes, cancel` stops the request or command; `No, keep going` closes the question. A command on the side channel gets its own `Cancel the side command` row. |
-| Bash mode (`$` prompt), nothing running | Arms without a hint (or click the `> prompt` hint to leave in one step) | Opens "Leave bash mode?". `Yes` returns to the `>` prompt; `No` stays. |
+| Busy (thinking or working, or a bash-mode command running) | Arms; the status bar shows `Esc again to cancel this` | Opens "Cancel this?". `Yes, cancel` stops the request or command; `No, keep going` closes the question. A command on the side channel gets its own `Cancel the side command` row. |
+| Bash mode (`$` prompt), nothing running | Arms; the status bar shows `Esc again to leave bash mode` (or click the `> prompt` hint to leave in one step) | Opens "Leave bash mode?". `Yes` returns to the `>` prompt; `No` stays. |
 | Idle, empty prompt | Arms without a hint | Opens "Quit Aurora?". `Yes` quits; `No` stays. Typing `y` and Enter at the status-bar question also works. |
 
 Every question uses the same menu as the rest of the app: ↑/↓ and Enter, or
@@ -104,13 +106,15 @@ Two cases don't follow this rule, on purpose:
 ## Typing while the model works
 
 - Enter queues the line as the next prompt, and a note says so.
-- Ctrl+Enter or Ctrl+Space sends the line into the running turn; the model
-  reads it with the next tool result. Ctrl+Space works in every terminal.
+- Ctrl+G, Ctrl+Enter or Ctrl+Space sends the line into the running turn; the model
+  reads it with the next tool result. Ctrl+G works in every terminal.
+  macOS may keep Ctrl+Space for switching input sources. Clicking the note
+  under a queued line injects that line.
   Ctrl+Enter works only in terminals that report it (kitty, WezTerm, iTerm2
   or xterm with modified-key reporting); the rest send a plain Enter. A line
   the model hasn't read when the turn ends becomes the next prompt. Pressing
   Esc twice drops it.
-- Ctrl+Enter or Ctrl+Space on an empty line acts on everything queued. Plain
+- Ctrl+G, Ctrl+Enter or Ctrl+Space on an empty line acts on everything queued. Plain
   prompts go into the running turn and safe `/commands` and `!` lines run
   alongside it. If the queue holds a command that rewrites the session
   (`/clear`, `/compact` and similar), the turn is cancelled and the whole

@@ -3,20 +3,12 @@ JSON-schema parameters, provider-agnostic) plus a `run(args) -> str`.
 Writes/commands are gated by the caller (agent.py) via approve.py; the tools
 themselves just do the work. Reads and web tools need no approval."""
 
-import atexit
 import collections
 import re
 import subprocess
-import threading
-import time
 from pathlib import Path
 
-from . import guard
-from . import patch as patchmod
-from .patch import not_found_hint as _not_found_hint
-from .paths import write_text_preserving
 
-MAX_READ_BYTES = 200_000
 
 # which tools mutate / execute — the caller gates these
 NEEDS_APPROVAL = {"write_file", "edit_file", "run_command", "apply_patch",
@@ -40,6 +32,25 @@ def needs_approval(name: str, args: dict | None = None) -> bool:
     if name == "web_fetch" and args is not None:
         return url_needs_approval(str(args.get("url", "")))
     return False
+
+
+def public_address(a) -> bool:
+    """R662: is this `ipaddress` address on the public internet? An IPv6 address that carries an IPv4 one (mapped,
+    6to4, NAT64, IPv4-compatible) is only as public as the address inside."""
+    if a.version == 4:
+        return a.is_global
+    n = int(a)
+    if a.ipv4_mapped is not None:
+        return public_address(a.ipv4_mapped)
+    if n >> 80 == 0x0064FF9B0001:                 # 64:ff9b:1::/48, NAT64 for local use
+        return False
+    if a.sixtofour is not None:                   # 2002::/16 (newer Pythons call all of it private)
+        return public_address(a.sixtofour)
+    if n > 1 and n >> 32 in (0, 0x0064FF9B << 64):          # ::a.b.c.d and 64:ff9b::/96
+        from ipaddress import IPv4Address
+        if not IPv4Address(n & 0xFFFFFFFF).is_global:
+            return False
+    return a.is_global
 
 
 def _private_host(host: str, resolve: bool = True) -> bool:
@@ -73,7 +84,7 @@ def _private_host(host: str, resolve: bool = True) -> bool:
         if addrs is None and "." not in host:
             return True
         if addrs is not None:
-            return any(not a.is_global for a in addrs)
+            return any(not public_address(a) for a in addrs)
         if not resolve:
             return False
         try:
@@ -81,7 +92,7 @@ def _private_host(host: str, resolve: bool = True) -> bool:
                      for ai in socket.getaddrinfo(host, None)]
         except (OSError, ValueError):
             return False      # unresolvable: the fetch itself will just fail
-    return any(not a.is_global for a in addrs)
+    return any(not public_address(a) for a in addrs)
 
 
 def url_needs_approval(url: str) -> bool:
@@ -153,197 +164,6 @@ def _resolve(path: str) -> Path:
     return Path(path).expanduser()
 
 
-def _skip_lines(fb, n: int) -> bool:
-    """R327: leave binary file `fb` positioned at the start of line n+1 by
-    counting newlines in 1 MB blocks (no decoding, no per-line objects).
-    False when the file has fewer than n lines."""
-    seen = 0
-    while seen < n:
-        block = fb.read(1 << 20)
-        if not block:
-            return False
-        c = block.count(b"\n")
-        if seen + c >= n:
-            pos = -1
-            for _ in range(n - seen):
-                pos = block.index(b"\n", pos + 1)
-            fb.seek(fb.tell() - len(block) + pos + 1)
-            return True
-        seen += c
-    return True
-
-
-def _tail_lines(p: Path, n: int) -> tuple[list[str], int]:
-    """R327: the last `n` lines and the file's total line count, found by
-    reading backwards from the end — O(n), not O(file) — except that the total
-    is only exact when the whole file was reached, so it is returned as 0 when
-    unknown."""
-    with p.open("rb") as f:
-        size = f.seek(0, 2)
-        end, buf = size, b""
-        while end > 0 and buf.count(b"\n") <= n:
-            step = min(1 << 16, end)
-            end -= step
-            f.seek(end)
-            buf = f.read(step) + buf
-    lines = buf.decode("utf-8", errors="replace").splitlines(keepends=True)
-    return lines[-n:], (len(lines) if end == 0 else 0)
-
-
-def read_file(path: str, offset: int = 0, limit: int = 0, tail: int = 0,
-              **_) -> str:
-    """Read a text file, optionally a LINE RANGE (R90b): `offset` is the
-    1-based first line, `limit` the number of lines. Without a range the old
-    behaviour is unchanged — the head of the file up to MAX_READ_BYTES.
-
-    The range exists because the truncation notice tells the model to "read
-    a specific range" after a big file; before this there was no way for it
-    to actually do that, so it could only re-read the same head forever."""
-    p = _resolve(path)
-    if not p.is_file():
-        return f"[error: no such file: {path}]"
-    try:
-        offset, limit, tail = int(offset or 0), int(limit or 0), int(tail or 0)
-    except (TypeError, ValueError):
-        return "[error: offset/limit/tail must be integers]"
-    if tail > 0:
-        lines, total = _tail_lines(p, tail)
-        if not lines:
-            return "[no lines: file is empty]"
-        text = "".join(lines)
-        if len(text) > MAX_READ_BYTES:
-            text = text[-MAX_READ_BYTES:]
-        where = (f"[last {len(lines)} lines of {total}]" if total
-                 else f"[last {len(lines)} lines]")
-        return where + "\n" + text
-    if offset or limit:
-        start = max(offset, 1)
-        out, n, total, more, size = [], 0, 0, False, 0
-        import io
-        fb = p.open("rb")
-        if start > 1 and not _skip_lines(fb, start - 1):
-            fb.close()
-            return f"[no lines: file has fewer than {start} lines]"
-        with io.TextIOWrapper(fb, encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f, start):   # stream: never slurp the file
-                total = i
-                if i < start:
-                    continue
-                if limit and n >= limit:
-                    more = True   # stopped early: the real total is unknown
-                    break
-                # R95f: stop at the byte cap too. `offset` with no `limit`
-                # otherwise accumulated every remaining line in memory before
-                # truncating at the end — on a multi-GB file that is the
-                # slurp this streaming loop exists to avoid.
-                if size >= MAX_READ_BYTES:
-                    more = True
-                    break
-                out.append(line)
-                size += len(line)
-                n += 1
-        if not out:
-            return f"[no lines: file has fewer than {start} lines]"
-        end = start + n - 1
-        text = "".join(out)
-        if len(text) > MAX_READ_BYTES:
-            text = text[:MAX_READ_BYTES] + \
-                f"\n[truncated at {MAX_READ_BYTES} bytes]"
-        where = f"[lines {start}-{end}, more follow]" if more \
-            else f"[lines {start}-{end} of {total}]"
-        return where + "\n" + text
-    with p.open("rb") as f:  # never slurp a huge file just to keep the head
-        data = f.read(MAX_READ_BYTES + 1)
-    text = data[:MAX_READ_BYTES].decode("utf-8", errors="replace")
-    if len(data) > MAX_READ_BYTES:
-        text += (f"\n[truncated at {MAX_READ_BYTES} bytes — re-read with "
-                 f"offset/limit for a specific line range]")
-    return text
-
-
-def list_dir(path: str = ".", **_) -> str:
-    p = _resolve(path)
-    if not p.is_dir():
-        return (f"[error: not a directory: {path} — cwd is {Path.cwd()}; "
-                f"use an absolute path or ~/…]")
-    out = []
-    for c in sorted(p.iterdir()):
-        out.append(f"{'d' if c.is_dir() else '-'} {c.name}")
-    return "\n".join(out) or "[empty]"
-
-
-GREP_PRUNE = [".git", "node_modules", ".venv", "venv", "__pycache__",
-              ".build", "build", "dist", ".mypy_cache", ".pytest_cache"]
-
-# Cap on how many paths find_files returns — a broad pattern over a big tree
-# (`*` from the repo root) could otherwise walk on forever; the model can
-# always narrow the pattern/path and re-run.
-MAX_FIND_RESULTS = 500
-
-
-# R292: find_files had no time bound at all (grep has GREP_TIMEOUT) — measured
-# 19.7s walking 812k entries under ~, and unbounded on a bigger tree or a
-# network mount, on the worker thread.
-FIND_TIMEOUT = 30
-
-
-def find_files(pattern: str, path: str = ".", _cancel=None, **_) -> str:
-    """Search for files by glob pattern (e.g. '*.py', 'test_*.py'),
-    recursively — the filename-search counterpart to `grep`'s content
-    search (feature request, 2026-07-27). Uses `os.walk` with the same
-    prune list as `grep` (GREP_PRUNE), pruning DURING the walk so an
-    excluded directory (node_modules, .venv, …) is never even descended
-    into — unlike `Path.rglob`, which has no way to skip a subtree mid-walk
-    and would still pay the cost of listing everything inside one.
-
-    Matches against both the bare filename (so a simple `*.py` matches at
-    any depth) and the path relative to `path` (so a pattern with a `/` in
-    it, e.g. `tests/test_*.py`, also works)."""
-    import fnmatch as _fnmatch
-    import os
-    root = _resolve(path)
-    if not root.is_dir():
-        return (f"[error: not a directory: {path} — cwd is {Path.cwd()}; "
-                f"use an absolute path or ~/…]")
-    import time as _time
-    out: list[str] = []
-    truncated = False
-    stopped = ""
-    deadline = _time.monotonic() + FIND_TIMEOUT
-    for dirpath, dirnames, filenames in os.walk(root):
-        # R292: once per directory — cheap next to the listing itself
-        if _time.monotonic() > deadline:
-            stopped = f"timed out after {FIND_TIMEOUT}s"
-            break
-        if _cancel is not None and _cancel():
-            stopped = "cancelled by user"
-            break
-        dirnames[:] = [d for d in dirnames if d not in GREP_PRUNE]
-        for name in filenames:
-            rel = (Path(dirpath) / name).relative_to(root).as_posix()
-            if _fnmatch.fnmatch(name, pattern) or _fnmatch.fnmatch(rel, pattern):
-                out.append(rel)
-                if len(out) >= MAX_FIND_RESULTS:
-                    truncated = True
-                    break
-        if truncated:
-            break
-    if stopped:
-        note = (f"[search {stopped} — results are PARTIAL; narrow the "
-                f"path/pattern]")
-        return ("\n".join(sorted(out)) + "\n" + note) if out else note
-    if not out:
-        return "[no matches]"
-    text = "\n".join(sorted(out))
-    if truncated:
-        text += (f"\n[truncated at {MAX_FIND_RESULTS} results — "
-                 f"narrow the pattern/path]")
-    return text
-
-
-GREP_TIMEOUT = 30
-
-
 # R450 (S9): also the ssh agent socket (`ssh-add -L`, `ssh host` as the user), database URLs/DSNs and personal access tokens
 _SECRET_ENV = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE|CREDENTIAL|_KEY$|_PASS$|^SSH_AUTH_SOCK$|"
                          r"^DATABASE_URL$|_DSN$|^DSN$|(^|_)PAT$)", re.I)
@@ -355,135 +175,6 @@ def _tool_env() -> dict:
     that runs `env` finds nothing to leak."""
     import os
     return {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
-
-
-def grep(pattern: str, path: str = ".", **_) -> str:
-    try:
-        excludes = [f"--exclude-dir={d}" for d in GREP_PRUNE]
-        # -E (extended regex), NOT the default BRE: models write ERE by
-        # habit — `(foo|bar)`, `a+`, `x?`. Under BRE those metacharacters are
-        # literals, so the search SILENTLY returns "[no matches]" instead of
-        # erroring, and the model concludes the code doesn't exist (R90b).
-        # R127: BINARY pipes, decoded once at the end. Text mode wraps the
-        # pipe in a TextIOWrapper whose `.read(n)` blocks until n chars have
-        # arrived — see the read loop below for why that broke the timeout.
-        proc = subprocess.Popen(
-            ["grep", "-rnIE", *excludes, *guard.grep_excludes(), "--", pattern, str(_resolve(path))],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        # R96m: read stdout INCREMENTALLY and stop once we have enough,
-        # instead of subprocess.run(capture_output=True) — that buffers
-        # grep's COMPLETE stdout before the old `out[:MAX_READ_BYTES]`
-        # truncation ever ran, so a broad pattern over a large tree
-        # (`grep -rn "e" ~`) could exhaust memory within the timeout, and
-        # the model is exactly the actor most likely to issue an
-        # over-broad pattern. Bound the PRODUCER, not the consumer:
-        # `select` waits for readability with the REMAINING timeout budget
-        # each iteration, so a stall between chunks (not just total runtime)
-        # is still caught, and the process is killed the moment enough
-        # output has arrived, instead of after it finishes producing more
-        # that would only be thrown away.
-        import os as _os
-        import select
-        import time
-        chunks: list[bytes] = []
-        total = 0
-        truncated = False
-        timed_out = False
-        # Review pass: stderr is ALSO piped, and was never drained here —
-        # only `select`ed for on stdout. `-rnI` over a tree with unreadable
-        # dirs/files produces a "Permission denied" line per miss, and grep
-        # can print enough of them to fill stderr's pipe buffer (64KB):
-        # once full, grep blocks trying to WRITE to it, produces no more
-        # stdout either, `select` (watching only stdout) never fires, and a
-        # search that would have finished in milliseconds burns the entire
-        # GREP_TIMEOUT and reports a false timeout. Drained the same way as
-        # stdout — `os.read` whatever's ready — but capped (STDERR_CAP)
-        # since only the first line ever gets shown (below); reads past the
-        # cap are still performed (draining, not accumulated) so the pipe
-        # never fills.
-        STDERR_CAP = 4096
-        stderr_chunks: list[bytes] = []
-        stderr_len = 0
-        watch = [proc.stdout, proc.stderr]
-        try:
-            deadline = time.monotonic() + GREP_TIMEOUT
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                ready, _, _ = select.select(watch, [], [], remaining)
-                if not ready:
-                    continue
-                if proc.stderr in ready:
-                    chunk = _os.read(proc.stderr.fileno(), 65536)
-                    if not chunk:
-                        watch.remove(proc.stderr)   # EOF — stop selecting on it
-                    elif stderr_len < STDERR_CAP:
-                        stderr_chunks.append(chunk)
-                        stderr_len += len(chunk)
-                if proc.stdout not in ready:
-                    continue
-                # R127: a raw `os.read` on the fd, NOT `proc.stdout.read(n)`.
-                # The latter is a buffered read that blocks until n bytes
-                # arrive or the process exits, so it could block FAR past the
-                # deadline `select` had just been given: the loop only bounded
-                # the wait BETWEEN reads, never a stall inside one. That is
-                # the normal shape for this tool — grep prints a few early
-                # matches, then scans a large tree for minutes — so the 30s
-                # timeout simply did not hold, on the worker thread.
-                # `os.read` returns whatever is available right now (>=1 byte,
-                # since select just said readable), so the loop always gets
-                # back to re-check the deadline.
-                chunk = _os.read(proc.stdout.fileno(), 65536)
-                if not chunk:
-                    break   # EOF — grep finished on its own
-                chunks.append(chunk)
-                total += len(chunk)
-                if total >= MAX_READ_BYTES:
-                    truncated = True
-                    break
-        finally:
-            # ANY exit from the loop above (normal, truncated, timed out, or
-            # an unexpected exception) must still reap the child — a bare
-            # `except Exception` around the whole function would otherwise
-            # leave it running/zombied, the exact failure mode R95c's
-            # process-group kill exists to prevent for run_command.
-            if timed_out or truncated:
-                proc.kill()
-            # Review pass: no blocking read here anymore — a bounded
-            # `proc.stderr.read(4096)` in this `finally` could itself hang
-            # with no deadline if grep were still alive holding stderr open
-            # (e.g. killed above but not yet reaped). Everything worth
-            # showing was already drained incrementally in the loop.
-            stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-            proc.stdout.close()
-            proc.stderr.close()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        if timed_out:
-            return f"[grep error: timeout after {GREP_TIMEOUT}s]"
-        out = b"".join(chunks).decode("utf-8", errors="replace").strip()
-        if out:
-            if truncated:
-                out = (out[:MAX_READ_BYTES]
-                       + f"\n[output truncated at {MAX_READ_BYTES} chars — "
-                         f"narrow the pattern/path]")
-            return out
-        # R95b: grep's exit codes are 0=matched, 1=no match, ≥2=ERROR. Only 1
-        # means "[no matches]". Reporting an error as "no matches" is the
-        # R90b failure mode again: an invalid regex made the model conclude
-        # the code didn't exist instead of fixing its pattern.
-        if proc.returncode >= 2:
-            err = stderr.strip().splitlines()
-            detail = err[0] if err else f"exit {proc.returncode}"
-            return f"[grep error: {detail}]"
-        return "[no matches]"
-    except Exception as e:
-        return f"[grep error: {e}]"
 
 
 def _read_for_edit(p: Path) -> tuple[str, bool]:
@@ -501,70 +192,6 @@ def _read_for_edit(p: Path) -> tuple[str, bool]:
 
 def _restore_newlines(text: str, crlf: bool) -> str:
     return text.replace("\n", "\r\n") if crlf else text
-
-
-def write_file(path: str, content: str, **_) -> str:
-    # R241: atomic + mode/symlink preserving. `Path.write_text` truncates
-    # first, so a crash, ENOSPC or a kill mid-write leaves the user's file
-    # truncated or empty.
-    p = _resolve(path)
-    write_text_preserving(p, content)
-    return f"[wrote {len(content)} bytes to {path}]"
-
-
-def edit_file(path: str, old: str, new: str, replace_all: bool = False,
-              **_) -> str:
-    """Replace `old` with `new`. Unique-anchor by default; `replace_all`
-    (R90g) opts into every occurrence, so renaming a symbol that appears 20×
-    is one call instead of 20 uniquely-anchored ones."""
-    p = _resolve(path)
-    if not p.is_file():
-        return f"[error: no such file: {path}]"
-    # R270: an empty `old` "occurs" len(text)+1 times — with replace_all it
-    # inserted `new` between every character of the file.
-    if not old:
-        return "[error: `old` must not be empty — use write_file to create or " \
-               "replace a whole file]"
-    text, crlf = _read_for_edit(p)                              # R269
-    n = text.count(old)
-    if n == 0:
-        fixed = patchmod.whitespace_edit(text, old, new)        # R457
-        if fixed is not None:
-            write_text_preserving(p, _restore_newlines(fixed, crlf))
-            return (f"[edited {path} — `old` matched once with different "
-                    "indentation/spacing; `new` was re-indented to match]")
-        return ("[error: `old` text not found — it must match exactly"
-                + _not_found_hint(text, old) + "]")
-    if n > 1 and not replace_all:
-        return (f"[error: `old` text appears {n} times — make it unique, "
-                f"or pass replace_all=true to change all {n}]")
-    write_text_preserving(p, _restore_newlines(text.replace(old, new),
-                                               crlf))   # R241, R269
-    return f"[edited {path}]" if n == 1 else f"[edited {path} — {n} occurrences]"
-
-
-def apply_patch(path: str, diff: str, **_) -> str:
-    """Apply a unified diff (R97) — one atomic multi-hunk change instead of
-    N sequential edit_file calls, each needing its own unique anchor. Hunks
-    are matched by CONTENT (context + removed lines), never by the diff's
-    own line numbers — see patch.py. All hunks apply, or none do and the
-    file is left untouched."""
-    p = _resolve(path)
-    if not p.is_file():
-        return f"[error: no such file: {path}]"
-    try:
-        hunks = patchmod.parse(diff)
-    except patchmod.PatchError as e:
-        return f"[error: {e}]"
-    text, crlf = _read_for_edit(p)                              # R269
-    try:
-        new_text = patchmod.apply(text, hunks)
-    except patchmod.PatchError as e:
-        return f"[error: {e}]"
-    if new_text == text:
-        return "[no changes — patch was a no-op]"
-    write_text_preserving(p, _restore_newlines(new_text, crlf))   # R241, R269
-    return f"[applied {len(hunks)} hunk(s) to {path}]"
 
 
 # default only: run_command's timeout is runtime.timeout when the engine has
@@ -861,342 +488,6 @@ def _run_command_once(command: str, workdir: str | None,
     return partial, None
 
 
-# R245: `run_command`/`wait_until` block the whole agent turn until the
-# command exits — fine for a `pytest` run, useless for a multi-minute model
-# download, where the very next thing the user does is ask "is it done yet?"
-# and that question can't even reach the model until the blocking call
-# returns. `background=True` launches the command detached (same
-# process-group ownership as the foreground path, R95c, so it can still be
-# killed as a whole tree) and returns a job id immediately; `check_command`
-# polls it. Module-level, not per-Engine: a job outlives the tool call that
-# started it, same lifetime class as the MCP servers in mcp.py.
-_BG_LOCK = threading.Lock()
-_BG_JOBS: dict[str, "_BackgroundJob"] = {}
-_BG_NEXT_ID = 1
-# a runaway model that keeps backgrounding jobs and never checks on them
-# must not be able to fork-bomb the host — same reasoning as COMMAND_OUTPUT_CAP
-# bounding a single command's memory instead of trusting the caller to stop.
-MAX_BACKGROUND_JOBS = 4
-# R293: finished jobs kept for check_command. Each holds up to
-# COMMAND_OUTPUT_CAP × 2 (10MB) of output, and nothing ever removed one, so
-# memory grew by up to 10MB per verbose job for the life of the process.
-MAX_FINISHED_JOBS = 8
-
-
-class _BackgroundJob:
-    def __init__(self, job_id: str, command: str, proc, pgid):
-        self.id = job_id
-        self.command = command
-        self.proc = proc
-        self.pgid = pgid
-        self.start = time.monotonic()
-        self.lock = threading.Lock()          # guards everything below
-        self.out_chunks: list[bytes] = []
-        self.err_chunks: list[bytes] = []
-        self.out_len = self.err_len = 0
-        self.truncated = False
-        self.done = False
-        self.returncode: int | None = None
-        self.lingering = False                # R567: a process it started still holds its output open
-
-
-def _bg_drain(job: "_BackgroundJob") -> None:
-    """Runs on its own thread for the job's whole lifetime, same
-    incremental-drain shape as `_run_command_once`'s read loop but with no
-    deadline — the job is meant to outlive this call. Marks the job done and
-    records its exit code once both pipes hit EOF and the process reaps."""
-    import os
-    import select
-    # R567: the job is done when its shell exits, not when its pipes close: `server & echo started` left a child
-    # holding them, so the job read "still running" forever and kept one of the MAX_BACKGROUND_JOBS slots. Output
-    # still arriving after the exit is kept; a short grace lets the last lines land first.
-    watch = [job.proc.stdout, job.proc.stderr]
-    exited_at = None
-    while watch or not job.done:
-        if exited_at is None and job.proc.poll() is not None:
-            exited_at = time.monotonic()
-        if exited_at is not None and not job.done and (not watch or time.monotonic() - exited_at >= _BG_EXIT_GRACE):
-            with job.lock:
-                job.done, job.returncode, job.lingering = True, job.proc.returncode, bool(watch)
-            continue
-        if not watch:
-            job.proc.wait()
-            continue
-        ready, _, _ = select.select(watch, [], [], 0.1 if exited_at is not None else 0.25)
-        for pipe in ready:
-            chunk = os.read(pipe.fileno(), 65536)
-            if not chunk:
-                watch.remove(pipe)
-                continue
-            with job.lock:
-                if pipe is job.proc.stdout:
-                    if job.out_len < COMMAND_OUTPUT_CAP:
-                        job.out_chunks.append(chunk)
-                        job.out_len += len(chunk)
-                    else:
-                        job.truncated = True
-                else:
-                    if job.err_len < COMMAND_OUTPUT_CAP:
-                        job.err_chunks.append(chunk)
-                        job.err_len += len(chunk)
-                    else:
-                        job.truncated = True
-    for pipe in (job.proc.stdout, job.proc.stderr):
-        try:
-            pipe.close()
-        except OSError:
-            pass
-    with job.lock:
-        job.lingering = False
-
-
-_BG_EXIT_GRACE = 0.3     # R567: seconds output may still arrive after the job's shell exited
-
-
-def _bg_output(job: "_BackgroundJob") -> str:
-    with job.lock:
-        out = b"".join(job.out_chunks).decode("utf-8", errors="replace")
-        err = b"".join(job.err_chunks).decode("utf-8", errors="replace")
-        truncated = job.truncated
-    s = out + err
-    if truncated:
-        s += (f"\n[output truncated at {COMMAND_OUTPUT_CAP} bytes — the "
-              "job kept running; redirect to a file if you need all of it]")
-    return s
-
-
-def _prune_finished_jobs_locked() -> None:
-    """R293: drop the oldest FINISHED jobs beyond MAX_FINISHED_JOBS. Caller
-    holds _BG_LOCK. A running job is never dropped (it still owns a process
-    group and a drain thread)."""
-    finished = [jid for jid, j in _BG_JOBS.items() if j.done]
-    for jid in finished[:max(0, len(finished) - MAX_FINISHED_JOBS)]:
-        del _BG_JOBS[jid]
-
-
-def _start_background(command: str, workdir: str | None) -> str:
-    """Returns a job id, or an `[error: ...]` string at MAX_BACKGROUND_JOBS —
-    same shape as the other tools' error returns, so the model sees it
-    without a separate exception path."""
-    import os
-    global _BG_NEXT_ID
-    with _BG_LOCK:
-        _prune_finished_jobs_locked()                            # R293
-        live = sum(1 for j in _BG_JOBS.values() if not j.done)
-        if live >= MAX_BACKGROUND_JOBS:
-            return (f"[error: {MAX_BACKGROUND_JOBS} background jobs already "
-                    "running — check_command() one to completion, or let "
-                    "one finish, before starting another]")
-        job_id = f"bg{_BG_NEXT_ID}"
-        _BG_NEXT_ID += 1
-    proc = subprocess.Popen(**_popen_command(command, workdir, _tool_env(), True),   # R452, R475
-                            stdin=subprocess.DEVNULL,           # R271
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True)
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    job = _BackgroundJob(job_id, command, proc, pgid)
-    with _BG_LOCK:
-        _BG_JOBS[job_id] = job
-    threading.Thread(target=_bg_drain, args=(job,), daemon=True).start()
-    return job_id
-
-
-def _kill_all_background_jobs() -> None:
-    """atexit hook — a background download/build must not outlive the
-    Aurora process that started it and silently keep running/holding
-    resources with no one watching it, the same orphan concern R95c's
-    process-group kill exists to prevent for run_command."""
-    with _BG_LOCK:
-        jobs = list(_BG_JOBS.values())
-    for job in jobs:
-        with job.lock:
-            if job.done and not job.lingering:
-                continue
-        _kill_group(job.proc, job.pgid)
-
-
-atexit.register(_kill_all_background_jobs)
-
-
-def check_command(job_id: str = "", tail: int = 4000, **_) -> str:
-    """Poll a job started by `run_command(..., background=True)`. With no
-    `job_id`, lists every known job (running or finished) so the model can
-    ask "what's running?" without having kept the id — e.g. after a compact
-    or a fresh turn that lost track of it. `tail` bounds how much of a
-    long-running job's output comes back per poll, keeping only the END of
-    it — the model is calling this repeatedly to watch progress, not to
-    re-read the whole thing from the start every time."""
-    with _BG_LOCK:
-        jobs = dict(_BG_JOBS)
-    if not job_id:
-        if not jobs:
-            return "[no background jobs]"
-        lines = []
-        for jid, job in sorted(jobs.items()):
-            with job.lock:
-                status = (f"exit {job.returncode}" if job.done
-                          else f"running {time.monotonic() - job.start:.0f}s")
-            lines.append(f"{jid}: {status} — {job.command}")
-        return "\n".join(lines)
-    job = jobs.get(job_id)
-    if job is None:
-        return f"[error: no such background job: {job_id}]"
-    out = _bg_output(job)
-    tail = max(200, int(tail or 4000))
-    if len(out) > tail:
-        out = f"[…{len(out) - tail} earlier bytes omitted…]\n" + out[-tail:]
-    with job.lock:
-        done, code = job.done, job.returncode
-    status = f"[exit {code}]" if done else "[still running]"
-    return f"{status}\n" + (out.strip() or "[no output yet]")
-
-
-def cancel_command(job_id: str, **_) -> str:
-    """Kill a job started by run_command(..., background=True) — R246. A
-    background job is deliberately disconnected from Esc-Esc's
-    `fe.cancel_event` (that event belongs to the current TURN, and the whole
-    point of backgrounding is that the job outlives its turn — see R245), so
-    there was no way to stop one short of it finishing or the whole process
-    exiting (the `_kill_all_background_jobs` atexit hook). Same
-    process-group kill as the foreground path (R95c/`_kill_group`) — reaches
-    the job's real child processes, not just its shell. `_bg_drain`'s own
-    thread observes the pipes closing and marks the job done/returncode
-    itself; this only sends the signal."""
-    with _BG_LOCK:
-        job = _BG_JOBS.get(job_id)
-    if job is None:
-        return f"[error: no such background job: {job_id}]"
-    with job.lock:
-        if job.done and not job.lingering:
-            return f"[{job_id}] already finished (exit {job.returncode}) — nothing to cancel"
-    _kill_group(job.proc, job.pgid)
-    return f"[{job_id}] kill signal sent"
-
-
-def _cancelled_text(e: "CommandCancelled") -> str:
-    partial = _squeeze(str(e))                                  # R310
-    return (partial + "\n" if partial else "") + \
-        "[cancelled by user — the command's process group was killed]"
-
-
-def run_command(command: str, cwd: str = "", background: bool = False,
-                _cancel=None, **_) -> str:
-    """Run a shell command, optionally in `cwd` (R90g) — otherwise the model
-    has to prefix every call with its own `cd … && …` inside the shell
-    string, which breaks as soon as a path needs quoting. `background=True`
-    (R245) starts it detached and returns immediately with a job id for
-    `check_command` — for anything expected to outlast one turn (a big
-    download, a long build) instead of blocking the whole agent loop on it."""
-    workdir = str(_resolve(cwd)) if cwd else None
-    if workdir and not Path(workdir).is_dir():
-        return f"[error: no such directory: {cwd}]"
-    if background:
-        job_id = _start_background(command, workdir)
-        if job_id.startswith("[error:"):
-            return job_id
-        return (f"[background job {job_id} started]\n"
-                f"check on it with check_command(job_id=\"{job_id}\")")
-    try:
-        out, code = _run_command_once(command, workdir, cancel=_cancel)
-    except CommandCancelled as e:                                # R272
-        return _cancelled_text(e)
-    if code is None:
-        head = f"[timeout after {COMMAND_TIMEOUT}s]"
-        # R310: a timeout is the classic runaway (`yes`, a hung server log),
-        # so it needs the model-facing limit most of all.
-        return f"{_squeeze(out)}\n{head}" if out else head
-    return (_squeeze(out.strip()) or "[no output]") + (
-        f"\n[exit {code}]" if code else "")
-
-
-def wait_until(command: str, cwd: str = "", interval: float = 2.0,
-              timeout: float = 60.0, then: str = "", _cancel=None,
-              **_) -> str:
-    """Repeatedly run `command` until it exits 0 or `timeout` seconds pass
-    (R100) — a general "poll until true or give up" tool. Useful for "wait
-    for the dev server to be listening", "wait until this file appears",
-    etc. — instead of the model guessing a single sleep duration and hoping
-    it was long enough.
-
-    `then` (feature request, 2026-07-27): a second command run ONCE,
-    immediately after `command` first succeeds, in the SAME gated call —
-    "when the server is up, curl it" as one atomic step. Without this the
-    model has to guess the boundary itself: a separate run_command call
-    right after wait_until succeeds still races the exact thing wait_until
-    was polling for (a listener that accepts the TCP connection a moment
-    before it's actually ready to answer, a file that exists but isn't
-    fully flushed yet) — this closes that race by running `then` in the
-    same breath as the successful poll, with no round-trip back through the
-    model in between.
-
-    Approval is asked ONCE for the whole call — `agent.py`'s gate wraps the
-    tool call itself, not each internal attempt, since re-approving every
-    poll would make this unusable. Each attempt reuses `_run_command_once`
-    directly (bypassing the approval gate, which already ran for this
-    call), same execution as `run_command` — process-group-safe. Each
-    attempt is capped to whatever's left of `timeout`, not the global
-    `COMMAND_TIMEOUT` (R125b) — otherwise a single hung attempt could run
-    up to COMMAND_TIMEOUT (300s default) even when the caller asked for a
-    much smaller overall timeout. `then` gets its own COMMAND_TIMEOUT-bounded
-    run, not carved out of the polling budget — it only ever runs once
-    `command` has already succeeded, so it isn't racing the same clock."""
-    import time as _time
-    workdir = str(_resolve(cwd)) if cwd else None
-    if workdir and not Path(workdir).is_dir():
-        return f"[error: no such directory: {cwd}]"
-    # bounded the same way COMMAND_TIMEOUT's default is — a wait tool must
-    # not become an unbounded background job the agent loop can't see
-    timeout = min(max(1.0, float(timeout or 60.0)), 300.0)
-    interval = max(0.5, float(interval or 2.0))
-    start = _time.monotonic()
-    attempt = 0
-    out, code = "", None
-    while True:
-        attempt += 1
-        remaining = timeout - (_time.monotonic() - start)
-        try:
-            kw = {"cancel": _cancel} if _cancel is not None else {}
-            out, code = _run_command_once(command, workdir,
-                                          timeout=max(0.1, remaining), **kw)
-        except CommandCancelled as e:                            # R272
-            return _cancelled_text(e)
-        shown = _squeeze(out.strip()) or "[no output]"
-        if code == 0:
-            elapsed = _time.monotonic() - start
-            head = (f"[wait_until: succeeded after {attempt} attempt(s), "
-                    f"{elapsed:.1f}s]\n{shown}")
-            if not then:
-                return head
-            try:
-                then_out, then_code = _run_command_once(then, workdir, **kw)
-            except CommandCancelled as e:                        # R272
-                return f"{head}\n{_cancelled_text(e)}"
-            then_shown = _squeeze(then_out.strip()) or "[no output]"
-            then_head = ("[then: timed out]" if then_code is None
-                        else f"[then: exit {then_code}]")
-            return f"{head}\n{then_head}\n{then_shown}"
-        if _time.monotonic() - start + interval > timeout:
-            status = "timed out mid-command" if code is None else f"exit {code}"
-            return (f"[wait_until: gave up after {attempt} attempt(s), "
-                    f"~{timeout:.0f}s ({status}) — last output:]\n{shown}")
-        # R272: an interruptible sleep between attempts
-        end = _time.monotonic() + interval
-        while _time.monotonic() < end:
-            if _cancel is not None and _cancel():
-                return "[cancelled by user between wait_until attempts]"
-            _time.sleep(min(_CANCEL_POLL_S, end - _time.monotonic()))
-
-
-def _text(v) -> str:
-    """TimeoutExpired's stdout/stderr are bytes even for a text-mode Popen."""
-    if not v:
-        return ""
-    return v.decode("utf-8", errors="replace") if isinstance(v, bytes) else v
-
-
 def _kill_group(proc, pgid=None) -> None:
     """SIGKILL the whole process group, falling back to the bare child. Best
     effort: the group may already be gone (race with a normal exit), and on a
@@ -1214,14 +505,6 @@ def _kill_group(proc, pgid=None) -> None:
     except (ProcessLookupError, OSError):
         pass
 
-
-RUNNERS = {
-    "read_file": read_file, "list_dir": list_dir, "grep": grep,
-    "find_files": find_files,
-    "write_file": write_file, "edit_file": edit_file, "run_command": run_command,
-    "apply_patch": apply_patch, "wait_until": wait_until,
-    "check_command": check_command, "cancel_command": cancel_command,
-}
 
 SPEC = [
     {"name": "read_file",
@@ -1363,7 +646,7 @@ def set_extensions(specs: list[dict], runners: dict) -> list[str]:
     _EXTENSION_SPECS. Returns human-readable warnings for the same
     `engine.extension_warnings` surface load/register failures already use."""
     global _EXTENSION_SPECS, _EXTENSION_RUNNERS
-    builtin_names = set(RUNNERS)
+    builtin_names = {s["name"] for s in SPEC}
     warnings: list[str] = []
     seen: set[str] = set()
     kept_specs: list[dict] = []
@@ -1475,60 +758,3 @@ def result_status(out: str) -> str:
     return "ok"
 
 
-# R272: builtins that honour the turn's cancel callback while they block.
-_CANCELLABLE = {"run_command", "wait_until", "find_files"}   # R292
-
-
-def run_tool(name: str, args: dict, cancel=None) -> str:
-    blocked = guard.check(name, args)       # R450: web mode only
-    if blocked:
-        return blocked
-    for table in (RUNNERS, _EXTENSION_RUNNERS):
-        if name in table:
-            try:
-                if cancel is not None and table is RUNNERS \
-                        and name in _CANCELLABLE:
-                    out = table[name](**args, _cancel=cancel)
-                else:
-                    out = table[name](**args)
-                # R144b: inside the guard. An extension's runner (user-authored,
-                # and `extensions.py` never states str as a hard contract) that
-                # returns None/dict/int made `len(out)` below raise TypeError
-                # OUTSIDE the try — killing the turn in exactly the way the
-                # comment below says must never happen.
-                if not isinstance(out, str):
-                    out = "" if out is None else str(out)
-            except Exception as e:
-                # a raising tool must NOT kill the turn: the assistant message
-                # already carries the tool_use, and a missing tool result makes
-                # every later request invalid (roles/tool_result pairing) —
-                # feed the failure back as the result instead
-                return (f"[tool error: {name}: "
-                        f"{e.__class__.__name__}: {e}]")
-            if len(out) > TOOL_OUTPUT_LIMIT:
-                out = (out[:TOOL_OUTPUT_LIMIT]
-                       + f"\n[output truncated at {TOOL_OUTPUT_LIMIT} chars "
-                         f"({len(out)} total) — narrow the query/read a "
-                         f"specific range]")
-            return out
-    return f"[error: unknown tool '{name}']"
-
-
-def run_tools_parallel(calls: list, cancel=None) -> dict[int, str]:
-    """Run several PARALLEL_SAFE calls at once (R94). `calls` is a list of
-    (index, name, args); returns {index: output}. Every tool here only reads
-    the filesystem or the network, and `run_tool` already swallows every
-    exception into a `[tool error: …]` string, so a worker can neither raise
-    nor corrupt shared state. The CALLER still processes results in the
-    original order — approvals, secret challenges and the transcript stay
-    strictly sequential, only the waiting overlaps."""
-    from concurrent.futures import ThreadPoolExecutor
-    def _run(n, a):
-        return run_tool(n, a, cancel=cancel) if cancel is not None else run_tool(n, a)
-    if len(calls) < 2:
-        return {i: _run(n, a) for i, n, a in calls}
-    with ThreadPoolExecutor(max_workers=min(len(calls), MAX_PARALLEL)) as pool:
-        # R302: the turn's cancel reaches batched calls too (R292's
-        # cancellable find_files was uncancellable inside a batch).
-        futures = {i: pool.submit(_run, n, a) for i, n, a in calls}
-        return {i: f.result() for i, f in futures.items()}

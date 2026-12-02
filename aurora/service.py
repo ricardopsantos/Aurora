@@ -14,6 +14,7 @@ import re
 
 from . import __version__ as _version
 from . import config as _config
+from . import folders              # the chat store (R383): shared with the past-chat search
 from . import guard as _guard
 from . import htmltext as _htmltext
 from . import keystore as _keystore
@@ -24,7 +25,9 @@ from . import rewind as _rewind
 from . import secrets as _secrets
 from . import session as _session
 from . import tools as _tools
+from . import tokens as _tokens
 from .providers.base import ProviderError
+from .engine import CompactFailed  # noqa: F401  (R646, for the UIs)
 
 __all__ = [
     "ProviderError", "version", "aurora_home",
@@ -35,21 +38,26 @@ __all__ = [
     "model_price", "refresh_prices", "refresh_prices_in_background",
     "session_records", "format_tool_call",
     "ModelEditError", "model_entries", "model_add", "model_update", "model_delete",
-    "load_models", "write_text_atomic",
+    "load_models", "write_text_atomic", "folders",
     "ConfigError", "config_redact", "config_restore", "config_parse", "config_check", "config_digest",
     "config_backup_write", "config_merge", "load_config",
 ]
 
 
 # ── identity / paths ────────────────────────────────────────────────────
+def estimate_tokens_from_chars(chars: int) -> int:
+    """The core's rough token estimate (~4 chars/token), for the web's notes."""
+    return _tokens.estimate_tokens_from_chars(chars)
+
+
 def version() -> str:
     return str(_version)
 
 
-def core_binary() -> str | None:
-    """R509: the aurora-rs a turn would start (rustcore.binary), or None."""
-    from . import rustcore
-    return rustcore.binary()
+def core_program() -> tuple[str, str]:
+    """R509: the program a turn would start and its build; ("", "none") without one."""
+    from . import turncore
+    return turncore.active().program()
 
 
 def aurora_home():
@@ -93,6 +101,10 @@ def list_sessions(limit: int = 20) -> list[tuple[str, str, str]]:
 def search_sessions(query: str, limit: int = 20, counts: bool = False) -> list[tuple]:
     """(id, when, event, snippet) for sessions whose log contains `query`; counts=True adds (hits, capped)."""
     return _session.search_sessions(query, limit, counts)
+
+
+def session_first(sid: str) -> str:
+    return _session.first_message(sid)
 
 
 def session_mtime(sid: str) -> float:
@@ -151,6 +163,19 @@ def diff_since(ref) -> str:
 
 def undo_preview() -> tuple[str, list[str]]:
     return _rewind.undo_preview()
+
+
+def rewind_to(ref: str) -> str:
+    return _rewind.restore(ref)
+
+
+def provider_is_local(cfg: dict, name: str) -> bool:
+    """R626: every address of this provider is on this machine or the local network (no money is spent on it)."""
+    from .providers.openai_compat import _is_lan_host
+    entry = (cfg.get("providers") or {}).get(name)
+    urls = entry.get("base_url") if isinstance(entry, dict) else None
+    urls = [urls] if isinstance(urls, str) else (urls or [])
+    return bool(urls) and all(_is_lan_host(str(u)) for u in urls)
 
 
 def undo_diff() -> str:
@@ -273,6 +298,12 @@ def load_config(path) -> dict:
 def has_secret(text: str) -> bool:
     """R463: does this text contain something secrets.scan would redact?"""
     return bool(_secrets.scan(text))
+
+
+def redact(text: str) -> tuple[str, bool]:
+    """R617: the text with its secrets masked, and whether there were any."""
+    found = _secrets.scan(text)
+    return _secrets.redact(text, found), bool(found)
 
 
 # ── R450: what the web page needs from the tool layer ────────────────────────

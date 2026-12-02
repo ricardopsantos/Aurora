@@ -48,10 +48,10 @@ def test_outbox_survives_a_reload_and_keeps_order(browser, app):
     for t in ("first", "second"):
         page.fill("#text", t); page.click("#go")
     page.wait_for_function("document.querySelectorAll('.msg.pending').length === 2")
+    page.route("**/api/send", lambda r: r.abort())
     ctx.set_offline(False)
     page.evaluate("navigator.serviceWorker && navigator.serviceWorker.ready")
     # reload while the outbox still holds both: they are drawn again and sent in order
-    page.route("**/api/send", lambda r: r.abort())
     page.reload(); page.wait_for_selector("#model:not(:empty)")
     page.wait_for_function("document.querySelectorAll('.msg.pending').length === 2")
     page.unroute("**/api/send")

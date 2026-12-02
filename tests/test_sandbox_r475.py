@@ -2,6 +2,7 @@
 
 Every test runs commands in the actual box (bubblewrap on Linux, sandbox-exec on macOS) against a fake home folder
 with planted secrets, so nothing real is read or written. Skipped where the box cannot run (its own trial run fails)."""
+from tests import pytools
 import os
 import socket
 import subprocess
@@ -176,13 +177,13 @@ def test_network_off_means_no_connection(box):
 def test_run_command_uses_the_box_and_bash_mode_does_not(box):
     from aurora import bashmode
     try:
-        assert tools.enable_sandbox(box.policy) == "" and tools.sandbox_active()
-        out = tools.run_command("echo $AURORA_SANDBOX; cat ~/.ssh/id_ed25519 2>&1; echo x >> ~/.bashrc 2>&1")
+        assert pytools.enable_sandbox(box.policy) == "" and pytools.sandbox_active()
+        out = pytools.run_command("echo $AURORA_SANDBOX; cat ~/.ssh/id_ed25519 2>&1; echo x >> ~/.bashrc 2>&1")
         assert "1" in out.splitlines()[0] and "PRIVATE KEY" not in out
         assert box.home.joinpath(".bashrc").read_text() == "# rc\n"
-        jid = tools.run_command("echo bg >> ~/.bashrc", background=True)
+        jid = pytools.run_command("echo bg >> ~/.bashrc", background=True)
         for _ in range(50):
-            if "running" not in tools.check_command(jid):
+            if "running" not in pytools.check_command(jid):
                 break
             threading.Event().wait(0.1)
         assert box.home.joinpath(".bashrc").read_text() == "# rc\n"                 # a background job is boxed too
@@ -190,7 +191,7 @@ def test_run_command_uses_the_box_and_bash_mode_does_not(box):
                               bashmode.initial_state(str(box.ws)), carry=False)
         assert "none" in res.out and "PRIVATE KEY" in res.out                       # the user's own terminal
     finally:
-        tools.disable_sandbox()
+        pytools.disable_sandbox()
 
 
 def test_argv_keeps_the_order_that_makes_hiding_win(box):

@@ -22,7 +22,7 @@ fn stringify(content: Option<&Value>) -> String {
     }
 }
 
-fn msg_tokens(m: &Value) -> u64 {
+pub(crate) fn msg_tokens(m: &Value) -> u64 {
     let images = m.get("images").and_then(Value::as_array).map_or(0, Vec::len) as u64;
     let mut n = estimate_tokens(&stringify(m.get("content"))) + 1500 * images;
     for tc in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {

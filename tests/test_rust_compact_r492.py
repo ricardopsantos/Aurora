@@ -1,4 +1,4 @@
-"""R492 — auto-compact in the Rust core folds history as Python's engine does
+"""R492, R706 — auto-compact in the Rust core folds history as Python's engine does
 (R14, R118, R154, R156): same trigger, same summarization request, same
 folded history sent next, same `compact` record. Python is the oracle."""
 
@@ -64,7 +64,7 @@ def test_fold_before_the_new_prompt(aurora_rs, tmp_path):
         assert rs_c[0][k] == py_c[0][k], (k, py_c[0], rs_c[0])
 
 
-def test_failed_summary_falls_back_to_a_clipped_flatten(aurora_rs, tmp_path):
+def test_failed_summary_below_95_percent_folds_nothing(aurora_rs, tmp_path):
     out = {}
     for name, argv in (("python", [sys.executable, "-m", "aurora"]), ("rust", [aurora_rs])):
         p, reqs, compacts, _ = _go(argv, tmp_path / name[:2], [_sse({"content": ""}), _sse({"content": "done"})])
@@ -72,7 +72,7 @@ def test_failed_summary_falls_back_to_a_clipped_flatten(aurora_rs, tmp_path):
         out[name] = (reqs, compacts)
     (py_reqs, py_c), (rs_reqs, rs_c) = out["python"], out["rust"]
     assert _strip_sys(rs_reqs[1]["messages"]) == _strip_sys(py_reqs[1]["messages"])
-    assert rs_c[0]["summarized"] is False and py_c[0]["summarized"] is False
+    assert rs_c == py_c == []                  # R654: nothing is removed while the request still fits
 
 
 def test_mid_turn_fold_after_a_big_tool_result(aurora_rs, tmp_path):

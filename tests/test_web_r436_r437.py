@@ -20,7 +20,7 @@ def test_r437_panels_have_one_title_and_notes_run_in_order():
     assert '<div class="nfind">' in html and '<div class="fl-head">' in html
     assert html.index('id="note-back"') > html.index('<div class="nhead">')
     assert "const serial = f => (chain = chain.then(f, f));" in js and "await serial(async () => {" in js
-    assert "if (dlg.contains(document.activeElement)) document.activeElement.blur();" in js
+    assert "dlg.tabIndex = -1; dlg.focus({ preventScroll: true });" in js          # R679: the panel itself, so still no field
 
 
 def test_r437_export_lists_render_the_same_in_parallel():

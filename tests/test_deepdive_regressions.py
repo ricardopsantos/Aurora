@@ -1,13 +1,15 @@
 """Regression tests for the 2026-09-24 deep-dive findings (R264+). One test
 group per requirement; each was reproduced against the unfixed code first."""
 
+from tests import pytools
 import json as _json
 
 import pytest
 
-from aurora import agent
+from tests import rules as rules_rs
 from aurora.providers.base import ToolCall, TurnResult
 from tests.test_core import FakeProvider, _cb
+from tests import loop
 
 _GH = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
@@ -18,7 +20,7 @@ def test_write_arg_secret_stop_leaves_a_closed_valid_history():
     prov = FakeProvider([TurnResult(text="", tool_calls=[call])])
     msgs = [{"role": "user", "content": "save my token"}]
     log = []
-    turn = agent.run_turn(prov, "m", msgs, "", _cb(log=log, secret_ans="stop"),
+    turn = loop.run_turn(prov, "m", msgs, "", _cb(log=log, secret_ans="stop"),
                           5, True)
     assert turn.cancelled
     # history ends on an assistant message with NO dangling tool_calls
@@ -56,25 +58,25 @@ class _SeqProv:
         return 0.0
 
 
+# ── R289: a turn the core folded part-way is still a turn that produced something ──
 def test_turn_that_folds_mid_turn_is_still_logged_as_produced(tmp_path, monkeypatch):
     from tests.test_core import _FEQuiet, _mk_engine
     e = _mk_engine(tmp_path, monkeypatch)
     e.redact_secrets = False
-    # a long prior history the mid-turn fold will collapse
+    e.compact_keep_recent_tokens = 500
+    monkeypatch.setattr(e, "_context_limit_nonblocking", lambda *a, **k: 8000)
     for i in range(30):
-        e.messages += [{"role": "user", "content": f"q{i}"},
-                       {"role": "assistant", "content": f"a{i}"}]
-    call = ToolCall("c1", "list_dir", {"path": str(tmp_path)})
-    prov = _SeqProv([TurnResult(text="", tool_calls=[call], input_tokens=5,
-                                output_tokens=5),
-                     TurnResult(text="final answer", input_tokens=5,
-                                output_tokens=5)])
+        e.messages += [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"}]
+    before = len(e.messages)
+    big = tmp_path / "big.txt"
+    big.write_text("z" * 30000)
+    call = ToolCall("c1", "read_file", {"path": str(big)})
+    prov = _SeqProv([TurnResult(text="", tool_calls=[call], input_tokens=5, output_tokens=5),
+                     TurnResult(text="SUMMARY", input_tokens=5, output_tokens=5),
+                     TurnResult(text="final answer", input_tokens=5, output_tokens=5)])
     monkeypatch.setattr(e, "_provider_for", lambda *a, **k: prov)
-
-    def fold():   # what a real fold does: shrink IN PLACE, keep a valid tail
-        e.messages[:] = [{"role": "user", "content": "[summary]"}] + e.messages[-2:]
-    monkeypatch.setattr(e, "_maybe_auto_compact_mid_turn", lambda fe: fold())
     e.send("do it", _FEQuiet())
+    assert len(e.messages) < before                      # it did fold
     recs = [r for r in e.session.iter_records() if r["event"] == "assistant"]
     assert recs and recs[-1]["text"] == "final answer"
 
@@ -132,39 +134,36 @@ def test_run_turn_degrades_instead_of_orphaning_a_tool_call():
                 raise MalformedToolCall("tool arguments are not a JSON object")
             return TurnResult(text="plain answer")
     msgs = [{"role": "user", "content": "go"}]
-    agent.run_turn(_P([]), "m", msgs, "", _cb(), 5, True)
+    loop.run_turn(_P([]), "m", msgs, "", _cb(), 5, True)
     assert msgs[-1] == {"role": "assistant", "content": "plain answer"}
     assert not any(m.get("tool_calls") for m in msgs)
 
 
 # ── R269: edits keep a file's line endings ─────────────────────────────────
 def test_edit_file_keeps_crlf_line_endings(tmp_path):
-    from aurora import tools
     f = tmp_path / "w.txt"
     f.write_bytes(b"a\r\nb\r\nc\r\n")
-    assert tools.edit_file(str(f), "b", "B").startswith("[edited")
+    assert pytools.edit_file(str(f), "b", "B").startswith("[edited")
     assert f.read_bytes() == b"a\r\nB\r\nc\r\n"
     # a multi-line `old` written with LF (how models write) still matches
-    tools.edit_file(str(f), "a\nB", "x\ny")
+    pytools.edit_file(str(f), "a\nB", "x\ny")
     assert f.read_bytes() == b"x\r\ny\r\nc\r\n"
 
 
 def test_apply_patch_keeps_crlf_line_endings(tmp_path):
-    from aurora import tools
     f = tmp_path / "w.txt"
     f.write_bytes(b"one\r\ntwo\r\nthree\r\n")
-    out = tools.apply_patch(str(f), "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n")
+    out = pytools.apply_patch(str(f), "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n")
     assert out.startswith("[applied"), out
     assert f.read_bytes() == b"one\r\nTWO\r\nthree\r\n"
 
 
 def test_edit_file_leaves_lf_and_mixed_files_byte_faithful(tmp_path):
-    from aurora import tools
     lf, mixed = tmp_path / "lf.txt", tmp_path / "mixed.txt"
     lf.write_bytes(b"a\nb\n")
     mixed.write_bytes(b"a\r\nb\nc\r\n")
-    tools.edit_file(str(lf), "b", "B")
-    tools.edit_file(str(mixed), "c", "C")
+    pytools.edit_file(str(lf), "b", "B")
+    pytools.edit_file(str(mixed), "c", "C")
     assert lf.read_bytes() == b"a\nB\n"
     assert mixed.read_bytes() == b"a\r\nb\nC\r\n"
 
@@ -172,10 +171,9 @@ def test_edit_file_leaves_lf_and_mixed_files_byte_faithful(tmp_path):
 # ── R270: edit_file refuses an empty `old` ──────────────────────────────────
 @pytest.mark.parametrize("replace_all", [False, True])
 def test_edit_file_rejects_empty_old(tmp_path, replace_all):
-    from aurora import tools
     f = tmp_path / "e.txt"
     f.write_text("abc")
-    out = tools.edit_file(str(f), "", "X", replace_all=replace_all)
+    out = pytools.edit_file(str(f), "", "X", replace_all=replace_all)
     assert out.startswith("[error:") and "empty" in out
     assert f.read_text() == "abc"
 
@@ -204,23 +202,21 @@ def live_stdin(monkeypatch):
 def test_a_stdin_reading_command_gets_eof_not_a_hang(live_stdin):
     import time
 
-    from aurora import tools
     t0 = time.monotonic()
-    out = tools.run_command("head -c 5; echo done")
+    out = pytools.run_command("head -c 5; echo done")
     assert time.monotonic() - t0 < 2 and "done" in out
 
 
 def test_background_job_stdin_is_not_inherited(live_stdin):
     import time
 
-    from aurora import tools
-    jid = tools._start_background("head -c 5; echo done", None)
+    jid = pytools._start_background("head -c 5; echo done", None)
     for _ in range(40):
-        if tools._BG_JOBS[jid].done:
+        if pytools._BG_JOBS[jid].done:
             break
         time.sleep(0.05)
-    assert tools._BG_JOBS[jid].done
-    assert "done" in tools._bg_output(tools._BG_JOBS[jid])
+    assert pytools._BG_JOBS[jid].done
+    assert "done" in pytools._bg_output(pytools._BG_JOBS[jid])
 
 
 # ── R272: a foreground command is cancellable ───────────────────────────────
@@ -233,10 +229,9 @@ def _cancel_after(seconds):
 def test_run_command_honours_cancel_and_kills_the_group(tmp_path):
     import time
 
-    from aurora import tools
     marker = tmp_path / "child_alive"
     t0 = time.monotonic()
-    out = tools.run_tool(
+    out = pytools.run_tool(
         "run_command",
         {"command": f"(sleep 3; touch {marker}) & echo started; sleep 30"},
         cancel=_cancel_after(0.3))
@@ -249,9 +244,8 @@ def test_run_command_honours_cancel_and_kills_the_group(tmp_path):
 def test_wait_until_honours_cancel_between_attempts():
     import time
 
-    from aurora import tools
     t0 = time.monotonic()
-    out = tools.run_tool("wait_until", {"command": "false", "interval": 5,
+    out = pytools.run_tool("wait_until", {"command": "false", "interval": 5,
                                         "timeout": 60},
                          cancel=_cancel_after(0.3))
     assert time.monotonic() - t0 < 2 and "cancelled" in out
@@ -429,18 +423,16 @@ def test_rotated_parts_past_nine_are_not_phantom_sessions(tmp_path, monkeypatch)
 ])
 def test_always_allow_does_not_generalize_payload_commands(tmp_path, monkeypatch,
                                                            approved, probe):
-    from aurora import approve
     monkeypatch.setenv("AURORA_HOME", str(tmp_path))
-    rule = approve.add_rule("run_command", {"command": approved})
-    assert approve.is_allowed("run_command", {"command": approved}), rule
-    assert not approve.is_allowed("run_command", {"command": probe}), rule
+    rule = rules_rs.add_rule("run_command", {"command": approved})
+    assert rules_rs.is_allowed("run_command", {"command": approved}), rule
+    assert not rules_rs.is_allowed("run_command", {"command": probe}), rule
 
 
 def test_plain_git_subcommands_still_generalize(tmp_path, monkeypatch):
-    from aurora import approve
     monkeypatch.setenv("AURORA_HOME", str(tmp_path))
-    approve.add_rule("run_command", {"command": "git log --oneline -5"})
-    assert approve.is_allowed("run_command", {"command": "git log -p HEAD~2"})
+    rules_rs.add_rule("run_command", {"command": "git log --oneline -5"})
+    assert rules_rs.is_allowed("run_command", {"command": "git log -p HEAD~2"})
 
 
 # ── R278: OpenRouter keys and `export` credential lines are detected ───────
@@ -567,13 +559,13 @@ def test_concurrent_diff_never_loses_a_checkpoint(tmp_path, monkeypatch):
     ("za\nbz\n", "@@ -1,2 +1,2 @@\n-a\n-b\n+A\n+B\n"),
 ])
 def test_patch_never_anchors_inside_a_line(text, diff):
-    from aurora import patch
+    from tests import pypatch as patch
     with pytest.raises(patch.PatchError):
         patch.apply(text, patch.parse(diff))
 
 
 def test_patch_counts_only_whole_line_matches_for_uniqueness():
-    from aurora import patch
+    from tests import pypatch as patch
     # 'x = 1' appears as a whole line once, and inside 'max = 10' once:
     # the substring count said "2 matches", the real answer is 1.
     text = "max = 10\nx = 1\n"
@@ -650,24 +642,6 @@ def test_url_needs_approval_policy(url, gated):
     assert tools.needs_approval("web_fetch") is False   # checkpoint path: never
 
 
-@pytest.mark.python_loop  # mocks Python's fetch; Rust's gate: test_rust_ext_r495 (url_needs_approval)
-def test_private_fetch_is_gated_and_never_prefetched(monkeypatch):
-    from aurora import tools
-    ran = []
-    monkeypatch.setitem(tools._EXTENSION_RUNNERS, "web_fetch",
-                        lambda url, **_: ran.append(url) or "page")
-    calls = [ToolCall("a", "web_fetch", {"url": "https://93.184.216.34/x"}),
-             ToolCall("b", "web_fetch", {"url": "http://169.254.169.254/"})]
-    prov = FakeProvider([TurnResult(tool_calls=calls), TurnResult(text="ok")])
-    asked, log = [], []
-    cb = _cb(log=log, approve_ans="n")
-    cb.approve = lambda t, a, d: asked.append(a["url"]) or "n"
-    agent.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5,
-                   True)
-    assert asked == ["http://169.254.169.254/"]
-    assert ran == ["https://93.184.216.34/x"]        # the denied one never ran
-
-
 def test_redirect_from_public_to_private_is_blocked(monkeypatch):
     import contextlib
 
@@ -700,11 +674,10 @@ def test_redirect_from_public_to_private_is_blocked(monkeypatch):
 
 
 def test_always_allow_web_fetch_is_scoped_to_one_origin(tmp_path, monkeypatch):
-    from aurora import approve
     monkeypatch.setenv("AURORA_HOME", str(tmp_path))
-    rule = approve.add_rule("web_fetch", {"url": "http://192.168.1.5:8080/a?x=1"})
+    rule = rules_rs.add_rule("web_fetch", {"url": "http://192.168.1.5:8080/a?x=1"})
     assert rule == "http://192.168.1.5:8080/*"
-    ok = approve.is_allowed
+    ok = rules_rs.is_allowed
     assert ok("web_fetch", {"url": "http://192.168.1.5:8080/other?y=2"})
     assert not ok("web_fetch", {"url": "http://192.168.1.6:8080/a"})
     assert not ok("web_fetch", {"url": "http://192.168.1.5:8080.evil.net/a"})
@@ -1039,31 +1012,28 @@ def test_find_files_stops_at_its_deadline(tmp_path, monkeypatch):
     import itertools
     import time
 
-    from aurora import tools
     _deep_tree(tmp_path)
     clock = itertools.count(0, 5.0)          # every check "takes" 5s
     monkeypatch.setattr(time, "monotonic", lambda: next(clock))
-    out = tools.find_files("*.nomatch", str(tmp_path))
+    out = pytools.find_files("*.nomatch", str(tmp_path))
     assert "timed out" in out and "PARTIAL" in out
 
 
 def test_find_files_honours_cancel(tmp_path):
-    from aurora import tools
     _deep_tree(tmp_path)
     calls = {"n": 0}
 
     def cancel():
         calls["n"] += 1
         return calls["n"] > 3
-    out = tools.run_tool("find_files", {"pattern": "*.txt", "path": str(tmp_path)},
+    out = pytools.run_tool("find_files", {"pattern": "*.txt", "path": str(tmp_path)},
                          cancel=cancel)
     assert "cancelled by user" in out and "PARTIAL" in out
 
 
 def test_find_files_normal_result_unchanged(tmp_path):
-    from aurora import tools
     _deep_tree(tmp_path, dirs=3)
-    assert tools.find_files("*.txt", str(tmp_path)) == \
+    assert pytools.find_files("*.txt", str(tmp_path)) == \
         "d0/f.txt\nd1/f.txt\nd2/f.txt"
 
 
@@ -1071,22 +1041,21 @@ def test_find_files_normal_result_unchanged(tmp_path):
 def test_finished_background_jobs_are_pruned(monkeypatch):
     import time
 
-    from aurora import tools
-    monkeypatch.setattr(tools, "_BG_JOBS", {})
+    monkeypatch.setattr(pytools, "_BG_JOBS", {})
     ids = []
-    for _ in range(tools.MAX_FINISHED_JOBS + 6):
-        jid = tools._start_background("echo x", None)
+    for _ in range(pytools.MAX_FINISHED_JOBS + 6):
+        jid = pytools._start_background("echo x", None)
         ids.append(jid)
         for _ in range(100):
-            if tools._BG_JOBS[jid].done:
+            if pytools._BG_JOBS[jid].done:
                 break
             time.sleep(0.02)
-    tools._start_background("sleep 5", None)          # one still running
-    done = [j for j in tools._BG_JOBS.values() if j.done]
-    assert len(done) <= tools.MAX_FINISHED_JOBS
-    assert ids[0] not in tools._BG_JOBS and ids[-1] in tools._BG_JOBS
-    assert any(not j.done for j in tools._BG_JOBS.values())   # running kept
-    tools._kill_all_background_jobs()
+    pytools._start_background("sleep 5", None)          # one still running
+    done = [j for j in pytools._BG_JOBS.values() if j.done]
+    assert len(done) <= pytools.MAX_FINISHED_JOBS
+    assert ids[0] not in pytools._BG_JOBS and ids[-1] in pytools._BG_JOBS
+    assert any(not j.done for j in pytools._BG_JOBS.values())   # running kept
+    pytools._kill_all_background_jobs()
 
 
 # ── R297: /model warns about a model that will fail if picked ──────────────
@@ -1143,7 +1112,7 @@ def test_pick_model_shows_health_warning_before_first_render(
         tmp_path, monkeypatch, capsys):
     from aurora import ui
     from aurora.providers import openai_compat as oc
-    from tests.test_core import _CFG, _mk_engine
+    from tests.test_core import _mk_engine
 
     def fake_health(self, model):
         return {"ok": False, "detail": "not pulled"} if model == "m-two" else None

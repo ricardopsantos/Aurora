@@ -1,5 +1,9 @@
 # Handoff: check Aurora 2.0 on macOS now that the Rust loop is the default (R508)
 
+> **Historical record (2026-11-26).** This run is done; the results are in
+> `HANDOFF-BUILD-HOST.md`. The `aurora-2` branch has since merged into `main`, so the
+> commands below no longer apply as written.
+
 **Card:** claude-code `20261124-224007-create-aurora-2-0-convert-aurora-project`, the last check before review.
 **Written:** 2026-11-26 on the build host. **Branch:** `aurora-2`, at `804b00a` or later.
 Python is the oracle: where the two loops differ, Rust is wrong.

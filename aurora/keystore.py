@@ -303,8 +303,8 @@ def clear_key(env_var: str) -> list[str]:
     removed = []
     try:
         import keyring
-        if keyring.get_password(_SERVICE, env_var) is not None:
-            keyring.delete_password(_SERVICE, env_var)
+        if _bounded(lambda: keyring.get_password(_SERVICE, env_var)) is not None:      # R657
+            _bounded(lambda: keyring.delete_password(_SERVICE, env_var))
             removed.append("OS keyring")
     except Exception:
         pass

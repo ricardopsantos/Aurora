@@ -41,23 +41,20 @@ models:
     tools: true
 
 runtime:
-  # R508 (Aurora 2.0): which agent loop runs each turn. `rust` (the default)
-  # uses the `aurora-rs` core that install.sh builds; `python` keeps the
-  # Python loop. Without `aurora-rs` Aurora uses the Python loop anyway
-  # (looked up as AURORA_RS, then PATH, then target/release, then target/debug).
-  # The AURORA_CORE environment variable overrides this. Setting `rust`
-  # explicitly also shows a notice whenever a turn falls back to Python.
-  # core: python
   max_iterations: 10
   web_search: true
+  # R698: may the model search past chats? local (default): only while it runs
+  # on this machine or network; all: any model, which sends old chats to its
+  # provider; off.
+  # session_recall: local
   timeout: 300
   # R58: scan prompts + tool output for likely secrets (API keys, tokens,
   # .env-style credentials) and challenge before sending/logging. /redact
   # on|off toggles + persists here.
   redact_secrets: true
-  # R91: mark the system prompt as cacheable (cache_control breakpoint) so
-  # the bootstrap preamble isn't re-billed on every tool iteration of every
-  # turn. Per-model default: on for remote models, off for `model: local`
+  # R91: mark the system prompt as cacheable (cache_control breakpoint, sent
+  # only when the prompt is 4 KiB or more, the least Anthropic caches) so it
+  # isn't re-billed on every tool iteration of every turn. Per-model default: on for remote models, off for `model: local`
   # (llama.cpp keeps its own prefix cache); a model entry's `cache: true`
   # /`false` overrides. /cache on|off toggles + persists here, /cost shows
   # the hits.
@@ -96,9 +93,15 @@ runtime:
   # sandbox-exec on macOS): the machine read-only apart from the workspace,
   # Aurora's workspace/ folder, ~/.cache and a private /tmp; ssh keys,
   # credentials, Aurora's keys, the Docker socket and the user's D-Bus hidden.
-  # web: the web page's commands (default); all: the terminal's too; off.
-  # Commands you type in bash mode are never sandboxed.
-  sandbox: web
+  # all: the web page's and the terminal's commands (default); web: the web
+  # page's only; off. Where no sandbox works, commands run unboxed and Aurora
+  # says so. Commands you type in bash mode are never sandboxed.
+  sandbox: all
+  # R721: your own extensions run in this sandbox too (Linux); false: they run
+  # with everything you can reach.
+  extension_sandbox: true
+  # Seconds one extension tool call may take; 0: no limit.
+  extension_timeout: 600
   # false: no network inside the sandbox at all.
   sandbox_network: true
   # More folders the sandbox may write, e.g. [~/repositories].
@@ -123,6 +126,9 @@ runtime:
 # 30s, and a client ceiling under the server's own would make a large
 # instance unusable rather than merely slow (R187c).
 # mcp_servers:
+#   A server that times out or dies is restarted once, by the next call.
+#   `sandbox: true` on a server runs it inside the command sandbox (above);
+#   it is not started where no sandbox works.
 #   - name: filesystem
 #     command: npx
 #     args: ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allow"]

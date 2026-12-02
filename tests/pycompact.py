@@ -4,7 +4,7 @@ into a single plain-text transcript, which any provider can then consume as
 one user message. Tool calls don't translate 1:1 to a resumed turn's
 format, so we flatten rather than re-encode."""
 
-from . import tokens
+from aurora import tokens
 
 
 def _stringify(content) -> str:

@@ -37,6 +37,11 @@ class Hunk:
     # strings collide. apply() used to skip on that string equality and
     # silently no-op the deletion of an isolated blank line.
     changed: bool = True
+    # R587: every line is removed (no context, no '+'). Joined, `new` is ""
+    # either way, so this flag is what tells "delete these lines" from
+    # "replace them with one blank line": a deletion also takes the line's
+    # own newline, or the patch leaves an empty line where the text was.
+    drops_lines: bool = False
 
 
 class PatchError(Exception):
@@ -81,7 +86,11 @@ def parse(diff_text: str) -> list[Hunk]:
     authority on which file gets written, never anything embedded in the
     diff text itself (a model-supplied header naming a different file must
     never redirect where the patch lands)."""
-    lines = diff_text.splitlines()
+    # R657: a diff's lines end at a newline only; splitlines() also cut at form
+    # feeds, U+2028 and U+0085, so a file containing one could not be patched
+    lines = diff_text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
     hunks: list[Hunk] = []
     i = 0
     while i < len(lines):
@@ -130,7 +139,8 @@ def parse(diff_text: str) -> list[Hunk]:
                 f"context — include at least one unchanged line before or "
                 f"after the insertion point")
         hunks.append(Hunk("\n".join(old_lines), "\n".join(new_lines), header,
-                         changed=(old_lines != new_lines)))
+                         changed=(old_lines != new_lines),
+                         drops_lines=not new_lines))
     if not hunks:
         raise PatchError("no hunks found — expected a unified diff "
                          "(\"@@ ... @@\" hunk headers)")
@@ -159,7 +169,13 @@ def apply(text: str, hunks: list[Hunk]) -> str:
                 f"hunk {h.header!r}: context matches {n} times — add more "
                 f"surrounding lines to make it unique")
         i = hits[0]
-        text = text[:i] + h.new + text[i + len(h.old):]
+        end = i + len(h.old)
+        if h.drops_lines:     # R587: take the removed lines' newline too
+            if end < len(text):
+                end += 1
+            elif i > 0:
+                i -= 1
+        text = text[:i] + h.new + text[end:]
     return text
 
 

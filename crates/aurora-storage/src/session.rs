@@ -155,11 +155,37 @@ impl JsonlSession {
 pub fn restore_messages(records: &[Value]) -> Option<(Vec<Value>, usize)> {
     let mut msgs: Vec<Value> = Vec::new();
     let mut restored: usize = 0;
+    let mut any = false;
+    // R665: how things stood before each prompt, for a retry to go back to
+    let mut marks: Vec<(usize, Option<Value>)> = Vec::new();
     for r in records {
         let ev = r["event"].as_str().unwrap_or("");
+        if ev == "clear" && r["forget"].as_bool() == Some(true) {
+            // R658: what /clear dropped stays dropped (the session itself is still resumed)
+            any |= restored > 0;
+            msgs.clear();
+            marks.clear();
+            restored = 0;
+            continue;
+        }
+        if ev == "web_retry" {
+            // R665: the retried prompt and what followed it are gone
+            if let Some((n, last)) = marks.pop() {
+                any |= restored > 0;
+                msgs.truncate(n);
+                if let (Some(m), Some(content)) = (msgs.last_mut(), last) {
+                    m["content"] = content;
+                }
+                restored = msgs.iter().filter(|m| m["role"] == "user").count();
+            }
+            continue;
+        }
         let text = r["text"].as_str().unwrap_or("");
         if !(ev == "user" || ev == "assistant") || text.is_empty() {
             continue;
+        }
+        if ev == "user" {
+            marks.push((msgs.len(), msgs.last().map(|m| m["content"].clone())));
         }
         if let Some(last) = msgs.last_mut() {
             if last["role"] == ev {
@@ -174,7 +200,7 @@ pub fn restore_messages(records: &[Value]) -> Option<(Vec<Value>, usize)> {
         }
     }
     if restored == 0 {
-        return None;
+        return any.then_some((msgs, 0));
     }
     if msgs.last().is_some_and(|m| m["role"] == "user") {
         msgs.pop();
@@ -208,12 +234,27 @@ pub fn latest_session_id(dir: &Path) -> Option<String> {
     best.map(|(_, s)| s)
 }
 
+/// Does the file end in the middle of a line?
+fn torn(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = [0u8; 1];
+    fs::File::open(path)
+        .and_then(|mut f| f.seek(SeekFrom::End(-1)).and_then(|_| f.read_exact(&mut last)))
+        .is_ok_and(|_| last[0] != b'\n')
+}
+
 fn append_locked(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let fd = f.as_raw_fd();
     // SAFETY: fd is a valid descriptor owned by `f` for this whole block.
     unsafe { libc::flock(fd, libc::LOCK_EX) };
-    let res = f.write_all(bytes).and_then(|_| f.flush());
+    // R715: a writer killed halfway left a line without its end; this record must not be lost with it
+    let mut whole = Vec::with_capacity(bytes.len() + 1);
+    if torn(path) {
+        whole.push(b'\n');
+    }
+    whole.extend_from_slice(bytes);
+    let res = f.write_all(&whole).and_then(|_| f.flush());
     unsafe { libc::flock(fd, libc::LOCK_UN) };
     Ok(res?)
 }
@@ -320,6 +361,24 @@ mod tests {
         assert!(restore_messages(&[json!({"event": "tool"})]).is_none());
         // only a dangling prompt: still resumes the session, with no messages
         assert_eq!(restore_messages(&[json!({"event": "user", "text": "p"})]), Some((vec![], 0)));
+    }
+
+    // R665
+    #[test]
+    fn restore_forgets_what_a_retry_replaced() {
+        let recs = vec![
+            json!({"event": "user", "text": "a"}),
+            json!({"event": "assistant", "text": "b"}),
+            json!({"event": "user", "text": "secret"}),
+            json!({"event": "assistant", "text": "noted"}),
+            json!({"event": "web_retry"}),
+            json!({"event": "user", "text": "clean"}),
+            json!({"event": "assistant", "text": "d"}),
+        ];
+        let (msgs, n) = restore_messages(&recs).unwrap();
+        assert_eq!(n, 2);
+        let said: Vec<_> = msgs.iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(said, ["a", "b", "clean", "d"]);
     }
 
     #[test]

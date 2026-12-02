@@ -1,4 +1,4 @@
-"""R401 in the browser: the # picker and Notes' Send to chat button attach a note chip; Send carries it. Playwright; skipped where missing."""
+"""R401 in the browser: the # picker turns a note on (R634); the next message carries it. Playwright; skipped where missing."""
 import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
@@ -35,6 +35,7 @@ def test_r401_hash_picker_attaches_a_note_and_send_carries_it(browser, app, w, h
         page.keyboard.press("Enter")                    # picks; does not send
     assert page.is_hidden("#npick")
     assert page.input_value("#text") == "explain "
+    page.wait_for_selector("#chips .chip.note")
     assert page.locator("#chips .chip.note").inner_text().startswith("📝")
     assert "user" not in types(app)
     page.click("#go")
@@ -43,20 +44,4 @@ def test_r401_hash_picker_attaches_a_note_and_send_carries_it(browser, app, w, h
     page.wait_for_function("!document.querySelector('#chips .chip.note')")   # once per message
     page.click("#text"); page.keyboard.type("x #zzz"); page.wait_for_selector("#npick p")      # no match is said, not silent
     page.keyboard.press("Escape"); assert page.is_hidden("#npick")
-    assert not errors
-
-
-@pytest.mark.parametrize("w,h,mobile", VIEWS)
-def test_r401_notes_send_to_chat_button_attaches_the_open_note(browser, app, w, h, mobile):
-    call(app, "/api/notes/create", {"title": "Brief", "text": "context here"})
-    page, errors = _open(browser, app, w, h, mobile)
-    if mobile:
-        page.click("#sb-toggle"); page.wait_for_selector("#notes-btn", state="visible")
-    page.click("#notes-btn"); page.wait_for_selector("#note-list .n")
-    page.click("#note-list .n"); page.wait_for_selector("#note-send", state="visible")
-    page.click("#note-send")
-    page.wait_for_selector("#notes", state="hidden")
-    assert page.locator("#chips .chip.note span").inner_text() == "Brief"
-    page.click("#chips .chip.note button")              # removable before sending
-    assert page.locator("#chips .chip.note").count() == 0
     assert not errors

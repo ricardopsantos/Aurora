@@ -6,6 +6,7 @@ import pytest
 from aurora import agent, diagnose, ui
 from aurora.providers.base import ProviderError
 from tests.test_core import _cb, _mk_engine
+from tests import loop
 
 
 @pytest.mark.parametrize("err,kind", [
@@ -110,7 +111,7 @@ class _Rejecting:
 
 def test_a_rejected_key_mid_session_gets_cause_and_fixes():
     log = []
-    agent.run_turn(_Rejecting(), "m", [{"role": "user", "content": "hi"}], "s",
+    loop.run_turn(_Rejecting(), "m", [{"role": "user", "content": "hi"}], "s",
                    _cb(log=log), 5, True)
     note = next(e[1] for e in log if e[0] == "notify")
     assert "rejected the API key" in note and "aurora key set" in note
@@ -126,7 +127,7 @@ class _Down:
 
 def test_unreachable_mid_session_lists_fixes_without_leaking_the_host():
     log = []
-    agent.run_turn(_Down(), "m", [{"role": "user", "content": "hi"}], "s",
+    loop.run_turn(_Down(), "m", [{"role": "user", "content": "hi"}], "s",
                    _cb(log=log), 5, True)
     note = next(e[1] for e in log if e[0] == "notify")
     assert "local backend unreachable" in note and "fix:" in note

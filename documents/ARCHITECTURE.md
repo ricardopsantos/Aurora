@@ -7,6 +7,52 @@ in `REQUIREMENTS.md` with `requirements/` (the newer ones). Update this file
 whenever a change alters one of these shapes, not only when you add a
 requirement.
 
+## The picture
+
+![Aurora's layers: Python screens, the Frontend and service interfaces, the engine, the TurnCore interface, and the Rust core in its own process](architecture.svg)
+
+[architecture_details.svg](architecture_details.svg) is the same picture with the modules, protocol messages and files.
+
+Blue boxes are interfaces. The screens, the engine and the agent loop can each
+be replaced behind one:
+
+| To replace | Implement | What stays |
+|---|---|---|
+| A screen | `frontend.Frontend`, driving the engine and using `service` | Engine and core |
+| The Rust core | `turncore.TurnCore` | Every screen and the engine |
+
+Three simplifications in the drawing: `aurora-cli` also uses `aurora-storage`;
+the engine makes a few model requests itself (§3); and the terminal front ends
+import some core modules directly, where the web page may use only `service`
+(§1). Everything on screen is Python (`aurora/`); the agent loop runs only in
+Rust (`crates/`), since Aurora 3.0.
+
+## Module map
+
+Python package `aurora/`, by role. Each module's docstring says more.
+
+| Role | Modules |
+|---|---|
+| Entry and manual | `__main__.py` (CLI flags, `key`, `wipe`, `--web`), `man.py` (`--man` and `/<command> help`) |
+| Engine | `engine.py` (conversation state, turns, compaction, costs), `frontend.py` (the `Frontend` protocol), `service.py` (the facade for front ends, R394), `agent.py` (`AgentCallbacks`, `Turn`, error wording), `turncore.py` (the `TurnCore` interface, R701), `rustcore.py` (its Rust implementation: runs a turn in `aurora-rs --core`, R499) |
+| Providers | `providers/base.py` (contract, `side_completion`), `providers/openai_compat.py` (the one provider), `providers/happy_eyeballs.py` (IPv4/IPv6 race) |
+| Tools and safety | `tools.py` (the tool list, approval and network checks, the shell runner; the tools run in the core, R708), `approve.py` (approval gate, allow and deny rules), `secrets.py` (redaction; the core scans, R707), `sandbox.py` (command sandbox, R475), `guard.py` (whether the web page is served; the core guards the paths, R710), `htmltext.py` (HTML to text) |
+| Extensions | `extensions.py` (loader), `exthost.py` (`aurora-ext/1` host, R477), `mcp.py` (MCP stdio client), `extensions_bundled/` (`mcp_extension`, `web_extension`, `lint_extension`, `price_refresh_extension`, `recall_extension`) |
+| Sessions and storage | `session.py` (JSONL logs), `rewind.py` (checkpoints, `/rewind`, `/undo`), `config.py` (YAML, `${VAR}`, write-back), `configedit.py` and `modelcfg.py` (text edits of `config.yaml`, R423, R427), `paths.py` (`AURORA_HOME`, atomic writes), `keystore.py` (keys), `folders.py` (hidden chats, folders and chat names, R383), `recall.py` (past-chat search, R698) |
+| Commands | `bootstrap.py` (`/bootstrap`), `skills.py` (`/name`), `gitcommit.py` (`/commit`), `trybox.py` (`/try`), `ctxtree.py` (`/context`), `diagnose.py` (backend failure hints) |
+| Front ends | `tui.py` (full-screen TUI), `ui.py` (classic REPL and shared interaction code), `headless.py` (`-t`), `bashmode.py` (bash mode), `web/` (Aurora Lite, below) |
+| Display helpers | `mdrender.py` (streaming Markdown), `colors.py`, `clipboard.py`, `tokens.py` (token estimates) |
+
+The Rust workspace in `crates/`:
+
+| Crate | What |
+|---|---|
+| `aurora-core` | The agent loop, secret scan and history folding, and the traits the others implement (`Provider`, `Tool`, `Frontend`, `ApprovalPolicy`, `SessionLog`). Uses no other crate here. |
+| `aurora-providers` | The OpenAI-compatible client: streaming, endpoints, retries |
+| `aurora-tools` | Built-in tools, the command sandbox, the path guard, background jobs, skills, the `aurora-ext/1` client |
+| `aurora-storage` | Config, keys, approval rules, checkpoints, in the same file formats as Python |
+| `aurora-cli` | The `aurora-rs` program: `--core` (the protocol) and its own headless mode |
+
 ## 1. The two halves: engine and front ends
 
 Aurora is built around one hard boundary, enforced by a test
@@ -45,9 +91,10 @@ front end (tui.py / ui.py / headless.py / web/)  ──drives──>  Engine (en
     routes behind a bearer token. `core.py` holds the web `Frontend` and the
     one shared session: one engine, one turn at a time, with later messages
     queued in order (R373), and the events kept in memory so a page that
-    reconnects can replay what it missed. Notes, attachments, chat exports,
-    folders and shares each have their own module (`notes.py`, `attach.py`,
-    `export.py`, `folders.py`, `shares.py`). The pages are static files
+    reconnects can replay what it missed. Notes, attachments, chat exports
+    and shares each have their own module (`notes.py`, `attach.py`,
+    `export.py`, `shares.py`, and `memory.py` for the `remember` tool,
+    R462); chat folders are in `aurora/folders.py`, reached through `service`. The pages are static files
     (`index_v2.html` for `/`, `index_paper.html` for `/paper`, `index.html`
     for `/v1`) sharing one `app.js`, with `sw.js` and a manifest for offline
     use and the home screen.
@@ -55,7 +102,7 @@ front end (tui.py / ui.py / headless.py / web/)  ──drives──>  Engine (en
 The point of the boundary: a new front end means writing a new `Frontend`
 implementation, not changing the engine, and the web version was built that
 way. If something seems to need `print()` or a widget inside `engine.py` or
-`agent.py`, the abstraction is leaking; add a `Frontend` method instead.
+`rustcore.py`, the abstraction is leaking; add a `Frontend` method instead.
 
 The import check is only as good as its parsing (R90a). A relative import
 such as `from .ui import estimate_tokens` inside `engine.py` parses as
@@ -77,20 +124,31 @@ in and driven through the `Frontend` protocol above. The other is
 - sessions: `session_ids`, `session_exists`, `list_sessions`,
   `search_sessions`, `session_mtime`, `count_prompts`, `export_markdown`,
   `usage_by_model`, `new_session`, and `session_records` with
-  `format_tool_call` for the HTML export (R421);
+  `format_tool_call` for the HTML export (R421), and `folders`;
 - the `models:` list in `config.yaml`, edited as text: `model_entries`,
   `model_add`, `model_update`, `model_delete`, `load_models`,
   `write_text_atomic` and `ModelEditError` (R423);
+- the raw `config.yaml` and `config.local.yaml` editor (R427): `ConfigError`,
+  `config_redact`, `config_restore`, `config_parse`, `config_check`,
+  `config_digest`, `config_backup_write`, `config_merge` and `load_config`;
+- OpenRouter prices: `model_price`, `refresh_prices` and
+  `refresh_prices_in_background`;
 - remembered state: `load_state` and `save_state`;
 - the key store's prompt: `set_secret_prompter`;
 - checkpoints and undo: `checkpoints`, `diff_since`, `undo_preview`,
   `undo_diff` and `undo`;
+- what the page's own tools and safety rules need: `has_secret`,
+  `set_web_guard`, `url_needs_approval`, `html_to_plain`, `add_tools`,
+  `web_sandbox`, `sandbox_status`, `estimate_tokens`, `starts_with_path` and
+  `core_program`;
 - `ProviderError`.
 
 `aurora/web/` may import nothing else from the core, so `session`, `rewind`,
 `config`, `keystore` and `paths` can change freely as long as the facade keeps
 its signatures. `tests/test_architecture.py::test_web_imports_core_only_via_service`
-enforces this, resolving relative imports as described for R90a. Each facade
+enforces this, resolving relative imports as described for R90a. The terminal
+front ends are older and looser: `ui.py` and `tui.py` import the engine and
+modules such as `tools`, `bootstrap` and `rewind` directly. Each facade
 function looks up its target when called, so tests that patch
 `aurora.session` still work. A new front end (or a daemon or API mode) should
 use the same facade. If it needs more, add a function to the facade instead
@@ -102,95 +160,114 @@ resume, delete, rename, move). It accepts exact ids only and costs one
 scan the sessions folder once per call; don't add per-session checks back
 into them.
 
-## 2. The agent loop (`agent.py`)
+### The other boundary: `aurora/turncore.py` (R701)
 
-> **Aurora 2.0 (R499, R508):** by default each turn's loop runs in the Rust
-> core, `aurora-rs --core` (crates `aurora-core`, `aurora-providers`,
-> `aurora-tools`, `aurora-storage`, `aurora-cli`), driven from `Engine.send`
-> by `aurora/rustcore.py` over the `aurora-core/1` line protocol
-> (`documents/CORE_PROTOCOL.md`). The front ends, the session files, budgets
-> and costs stay in Python. `agent.py`, described below, is the Python loop:
-> it runs with `runtime.core: python` or `AURORA_CORE=python`, when
-> `aurora-rs` is not built, and for what the core cannot do yet (plan mode,
-> pictures in the prompt). Both loops must behave the same; a deliberate
-> difference goes in `documents/migration/06-DELIBERATE-DIFFERENCES.md`.
+The engine reaches the agent loop only through `turncore.active()`, which
+returns a `TurnCore`. It's a `Protocol`, like `Frontend`:
 
-`run_turn(provider, model, messages, system, cb: AgentCallbacks, ...)` is the
-loop between the model and the tools. It's driven entirely by callbacks
-(`AgentCallbacks`), so it knows nothing about the UI and can be tested
-directly with a fake provider and fake callbacks (see
-`tests/test_core.py::FakeProvider` and `_cb`). One call is one user turn, a
-`while True` loop that:
+- `run_turn(engine, provider, model, cb, tools_enabled)` runs one user turn,
+  changes `engine.messages` in place, reports through `cb` and returns a
+  `Turn`. `CoreUnavailable` means nothing ran.
+- `compact(engine, provider, model, limit, keep_recent_tokens, require_summary,
+  notify, cancel)` folds `engine.messages` in place and logs it (R706).
+- `scan_secrets(text)` returns the secrets as `(kind, start, end)`; with
+  `CoreUnavailable` the text was not scanned and must not be sent (R707). It
+  uses its own process, `aurora-rs --secrets-scan` (`CORE_PROTOCOL.md`).
+- `describe(engine)` is the `core` line of the startup header and `/status`,
+  and whether it's a warning.
+- `program()` is the program a turn would start and its build, for `/health`.
 
-1. Calls `provider.turn(...)`, which streams text through `cb.on_text`.
-2. If the response has tool calls, for each one: asks for approval if needed
-   (`tools.NEEDS_APPROVAL`), runs the R58 secret scan (see §7), runs the
-   tool, scans the output, and adds the (call, output) pair to `round_out`.
-3. Writes `round_out` to the history with `_flush()`, one message per call
-   through `tool_result_message()`. A provider may implement the optional
-   `tool_results_messages()` hook instead, to write a whole round as one
-   message if its API needs that for parallel tool results. No current
-   provider does.
-4. Repeats until the model stops calling tools (the final answer) or
-   something stops it: a cancel, the step limit with the user choosing to
-   stop, an approval answered "stop", or a secret challenge answered "stop".
+`rustcore.py` is the one implementation. To replace it, return another object
+from `turncore._default()`; `turncore.use()` does the same for a test.
+`tests/test_turncore_r701.py` runs a turn, `/status` and a headless run on a
+core that isn't Rust. `tests/test_architecture.py` fails if anything but
+`turncore.py` imports `rustcore`, if a screen or the engine names Rust, its
+binary or its build folders, or if the adapter imports a front end.
 
-The loop changes `messages` in place. `Engine.send` passes its own
-`self.messages` list, so the history carries over between turns without the
-loop knowing anything about the session or the engine.
+## 2. The agent loop (`crates/aurora-core`)
 
-In place is a contract (R154). `run_turn` holds that one list object for the
-whole turn, so anything that rewrites the history during a turn must change
-the same object. That's why `Engine.compact_history` does
-`self.messages[:] = ...` instead of assigning a new list. A new list would
-split the two: the engine would hold the new list while the loop kept adding
-to and sending the old one, and nothing would look wrong.
+Every turn's loop runs in `aurora-rs --core`, driven from `Engine.send` through
+`TurnCore` and `rustcore.py` over the `aurora-core/1` line protocol
+(`documents/CORE_PROTOCOL.md`). Without `aurora-rs` the turn fails with the
+install hint (R700); there is no other loop. A core that stays silent for 15
+seconds after a cancel, or sends an unreadable line, is killed and the turn ends (R703).
 
-Step 0 (R154) is `cb.maybe_compact()`, between rounds only. Before each
-request after the first, the loop asks the engine whether the history needs
-folding (auto-compact at 80%, see `_maybe_auto_compact_mid_turn`). The gap
-between rounds is the only safe point, because there every assistant
-`tool_calls` entry already has its matching `tool` results, so the list can
-be rewritten without leaving an invalid sequence. The loop knows when it's
-safe to ask; the engine owns the policy (the threshold, whether it's on, and
-what a fold does).
+| Python (engine and screens) | Rust (core) |
+|---|---|
+| Asking what to do about a secret in the prompt, the system prompt, budgets | Model requests and tool calls |
+| Asking for a compaction (`/compact`, before the prompt) | Every compaction (R706) |
+| Session records, costs, switching to a fallback model | The approval rules, checkpoints, the extension host |
+| Asking the user, drawing everything | Every secret scan: prompts (R707), replies, writes, tool output |
 
-Step 2 runs read-only calls at the same time (R94), and nothing visible
-changes. Before the loop that handles calls one by one, every call whose name
-is in `tools.PARALLEL_SAFE` is started at once through
-`tools.run_tools_parallel`, and the loop then takes their results in the
-model's original order. Keep this rule when you change it: only the waiting
-is parallel. Tool starts, approvals, secret challenges, the transcript and the
-history all stay in order. The user must never get two questions at once,
-and `messages` must never depend on which read finished first.
-`PARALLEL_SAFE` is an explicit list, not "every tool that needs no approval",
-because the test is "read-only and no shared state". A tool that needs no
-approval but keeps state is left out; `todo_write` (R93) was such a tool
-before it was removed.
+The core writes no session file. It sends each record as a `log` message and
+Python writes it. `Engine` keeps one core per model and restarts it when the
+model, the config path or the binary changes.
+
+`crates/aurora-core/src/agent.rs` is the loop between the model and the tools.
+It knows its provider, tools, rules and front end only as traits, so its own
+tests use fakes. Python's tests use a real core with a fake provider object,
+through the provider bridge (R505; `tests/loop.py`,
+`tests/test_core.py::FakeProvider` and `_cb`). One turn is a loop that:
+
+1. Requests a reply, streaming its text to the front end.
+2. Scans the reply and any content about to be written for secrets (§7).
+3. Asks for the budget and, at the step limit, whether to go on (§8).
+4. For each tool call: checks the rules and asks for approval if needed, takes
+   a checkpoint before a change, runs the tool and scans its output.
+5. Adds the results to the history, with any line the user typed meanwhile.
+6. Repeats until the model stops calling tools or something stops it: a
+   cancel, the step limit, the budget, an approval answered "stop", or a
+   secret challenge answered "stop".
+
+The history changes in place on the Python side. `rustcore.py` sends the list
+with the turn and, when the turn is done, extends `engine.messages`, or
+rewrites it with `[:]` when the core folded it.
+
+In place is a contract (R154): other code holds that list object, so anything
+that rewrites the history must change the same object. That's why
+`Engine.compact_history` does `self.messages[:] = ...` instead of assigning a
+new list.
+
+Between rounds only, before each request after the first, the core folds the
+history when it passes the auto-compact threshold (R154). That is the only safe
+point: every assistant `tool_calls` entry already has its matching results.
+
+Read-only calls of a round run at the same time (R94); only the waiting is
+parallel. Tool starts, approvals, secret challenges, the transcript and the
+history stay in the model's order.
 
 The fallback paths are deliberate. A malformed tool call gets one corrective
-retry; after that the model falls back to plain chat for the rest of the
-session (`turn.degraded`). A `ProviderError` is checked for known phrases
-("timed out", "context" with "exceed", and so on) to give specific advice
-instead of a raw exception. When you change one of these, add a case rather
-than replacing the pattern. The per-requirement entries say what each one
-guards against.
+retry; after that the turn continues as plain chat (`degraded`). A provider
+error is checked for known phrases to give specific advice instead of a raw
+error. When you change one of these, add a case rather than replacing the
+pattern. The per-requirement entries say what each one guards against.
 
-## 3. Providers (`providers/`)
+## 3. Providers
+
+There are two clients for the same API. A turn's requests go through
+`crates/aurora-providers`. Python's `aurora/providers/` serves what happens
+outside a turn: side requests (the approval prompt's Explain, the commit draft,
+side questions), health checks and context limits. A
+provider object replaced in-process (a test or an embedding) is called from the
+core over the provider bridge. A change to the request format or to connection
+handling usually belongs in both. What follows describes the Python client
+unless it says otherwise.
 
 `base.Provider` is the abstract contract. `turn()` returns a `TurnResult`
 (text, tool calls, stop reason, token counts), and `assistant_message()` and
 `tool_result_message()` turn Aurora's internal shapes into the API's format.
 There is one implementation:
 
-- `openai_compat.py` serves three kinds of backend: OpenRouter, a local
-  llama.cpp server, and any other OpenAI-compatible server (LM Studio and
-  others). Because of this, general fixes such as connect timeouts and
+- `openai_compat.py` serves four kinds of backend: OpenRouter, a local
+  llama.cpp server, Ollama (`type: ollama`, R223: its own health check and
+  `/api/show` for the context size), and any other OpenAI-compatible server
+  (LM Studio and others). Because of this, general fixes such as connect timeouts and
   retries live in one file but have to handle very different networks, from
   a local server reached over a VPN to a public API.
 
-`make_provider(name, cfg, timeout)` in `providers/__init__.py` builds the
-right provider from the `type:` field of a config entry.
+`make_provider(name, cfg, timeout)` in `providers/__init__.py` always returns
+an `OpenAICompatProvider`; the `type:` field of a config entry only changes
+behaviour inside it (`_is_ollama()`).
 
 Per-turn settings are attributes, not `turn()` parameters. `extra_body`,
 `on_think` and `cache_prompt` (R91) are set on the provider by `Engine.send`
@@ -212,7 +289,12 @@ sensible place for the marker: it's the one part of a request that stays the
 same for a whole session, and it's sent again, and billed again, on every
 tool step (R37).
 
-### Network handling (all in `openai_compat.py`; read this before changing connection code)
+### Network handling (read this before changing connection code)
+
+The names below are Python's, in `openai_compat.py`. The Rust client has the
+same host rules (`net.rs`: 5 or 20 seconds to connect, no certificate check for
+a literal private IP), the same `/props` probe and the same retries; its
+IPv4/IPv6 handling is its HTTP library's.
 
 Each of these exists because of a specific failure in real use:
 
@@ -308,7 +390,7 @@ OpenAI-compatible backend such as OpenRouter):
 
   Without `/props` everything still works. The context limit falls back to
   `context_limit` in `config.yaml` (128k by default), and `/status` shows
-  "remote API (no health endpoint)" instead of an error. Aurora handles
+  "remote API" instead of an error. Aurora handles
   OpenRouter and LM Studio this way, so it's a supported setup.
 
 ## 4. The TUI's three areas (`tui.py`, R53)
@@ -353,9 +435,11 @@ rule for new features too: put each one in the area that matches its role.
      colour is layered onto the row's base style (selected or not), so a
      plain label (approval and confirm menus have none) looks the same as
      before.
-3. The status bar (two lines, `FormattedTextControl`). It's read-only and
-   never scrolls or takes input. Line 1 shows identity only: model, context,
-   session id, and the mode (`prompt mode` or `bash mode`). Line 2 shows
+3. The status bar (two lines with a blank row between them, R137;
+   `FormattedTextControl`). It's read-only and never scrolls or takes input.
+   Line 1 shows identity only: model, context, generation speed, the mode
+   (`prompt mode` or `bash mode`) and the `copy` button. The session id
+   moved into the copy picker (R155). Line 2 shows
    key hints by default, replaced entirely by whichever temporary status is
    live. The order is exit question, waiting for an answer, copy notice,
    busy spinner, then key hints; the first that applies wins, and they never
@@ -380,20 +464,32 @@ care.
 
 | File | Lives in | What | Written by |
 |---|---|---|---|
-| `config.yaml` | Your checkout (only `config.yaml.example` is in the repo). Some setups commit and share it. | Providers, models and `runtime.*` defaults, including `secret_allowlist` (SHA-256 hashes only, see §7) | `persist_runtime_value()`, used by `/redact`, `/redact allowlist [clear]` and `/multiline`; the web page's model editor (R423, R427) |
+| `config.yaml` | Your checkout (only `config.yaml.example` is in the repo). Some setups commit and share it. | Providers, models and `runtime.*` defaults, including `secret_allowlist` (SHA-256 hashes only, see §7) | `persist_runtime_value()`, used by `/redact`, `/redact allowlist [clear]`, `/multiline`, `/thinking`, `/markdown`, `/cache`, `/autocompact`, `/fallback` and `/budget day`; the web page's model editor (R423, R427) |
 | `AURORA_HOME/config.local.yaml` | This machine | Settings for this machine only, merged over `config.yaml` (R316) | You, or the web page's YAML editor (R427) |
 | `AURORA_HOME/state.yaml` | This machine | `last_model` and `last_provider` (R51), and the web page's own `web_last_model`, `web_last_provider` and `web_auto_approve` | `config.save_state_values()` |
-| `AURORA_HOME/allowlist.yaml` | This machine | "Always allow" approval rules. (Not related to the secret allowlist above; same word, two features.) | `approve.add_rule()` |
-| `AURORA_HOME/denylist.yaml` | This machine | "Always DENY" approval rules. They're never asked again and no allow rule overrides them. | The approval prompt's "Always DENY" |
-| `AURORA_HOME/sessions/<id>.jsonl` | This machine | Every turn, tool call and approval, append-only. Past `session.SESSION_LOG_MAX_BYTES` (5 MB) a session continues in `<id>.2.jsonl`, `<id>.3.jsonl` and so on, so one session id maps to a sequence of parts, oldest first. Every reader in `session.py` walks that sequence through `_parts_for()`. Nothing is deleted; only the file a record goes to changes. | `Session.log()` |
+| `AURORA_HOME/allowlist.yaml` | This machine | "Always allow" approval rules. (Not related to the secret allowlist above; same word, two features.) | The core (`aurora-storage`) when an approval is answered "always"; `approve.py` loads, audits and prunes it |
+| `AURORA_HOME/denylist.yaml` | This machine | "Always DENY" approval rules. They're never asked again and no allow rule overrides them. | The core, when the approval prompt is answered "Always DENY" |
+| `AURORA_HOME/sessions/<id>.jsonl` | This machine | Every turn, tool call and approval, append-only. Past `session.SESSION_LOG_MAX_BYTES` (5 MB) a session continues in `<id>.2.jsonl`, `<id>.3.jsonl` and so on, so one session id maps to a sequence of parts, oldest first. Every reader in `session.py` walks that sequence through `_parts_for()`. Nothing is deleted; only the file a record goes to changes. | `Session.log()` (engine events) and the core (turns and tools), each record under the same file lock |
 | `AURORA_HOME/keys.enc` and `keys.salt` | This machine | The optional Fernet-encrypted key store and its PBKDF2 salt (see the keyring note below) | `keystore._encfile_save()` through `paths.write_bytes_atomic` (mode `0600`) |
 | `AURORA_HOME/bootstrap.md` | This machine | The saved global bootstrap prompt; a project's `.aurora/bootstrap.md` takes precedence | `/bootstrap set` |
 | `AURORA_HOME/trusted_bootstraps.json` | This machine | Project bootstrap prompts approved to run, as path to SHA-256 of the approved content; editing the prompt makes Aurora ask again (R286) | `bootstrap.trust()` |
-| `AURORA_HOME/checkpoints/<hash>/` | This machine | Shadow git repo with snapshots taken before each change (R47), capped at `rewind.RETENTION` (R151) | `rewind.checkpoint()` |
-| `AURORA_HOME/spend.json` | This machine | Daily spending totals for `/budget day`, 60 days kept (R340) | The engine |
+| `AURORA_HOME/checkpoints/<hash>/` | This machine | Shadow git repo with snapshots taken before each change (R47), capped at `rewind.RETENTION` (R151) | The core before each change (`aurora-storage` `rewind.rs`); `rewind.py` lists, restores and undoes |
+| `AURORA_HOME/spend.json` | This machine | Daily spending totals for `/budget day`, 60 days kept (R340) | The engine; `aurora-rs -t` in its own runs |
 | `AURORA_HOME/try/<timestamp>/` | This machine | Throwaway worktrees for `/try` (R342) | `trybox.py` |
-| `AURORA_HOME/web-notes/`, `web-chats.json`, `web-shares.json` | This machine | The web page's notes (one `.txt` per note plus `index.json`), chat folders and share links | `web/notes.py`, `web/folders.py`, `web/shares.py` |
+| `AURORA_HOME/web-notes/`, `web-chats.json`, `web-shares.json` | This machine | The web page's notes (one `.txt` per note plus `index.json`), chat folders and share links | `web/notes.py`, `folders.py`, `web/shares.py` |
 | `AURORA_HOME/workspace/input/` and `workspace/outputs/` | This machine | Files attached in the web page, and files Aurora writes for you (R413, R432) | `web/attach.py` |
+
+Who owns what, by operation (R718):
+
+| Resource | Writer | If interrupted |
+|---|---|---|
+| Session logs | Both sides append one whole line under `flock`; neither rewrites a line | A torn last line is skipped by readers, and the next record starts on a line of its own (R715) |
+| Configuration | Python only. The core reads it once, when it starts | The old file stays |
+| Keys | `keystore.py` writes `keys.enc` (Fernet, mode 0600) and the keyring; the core's key store only reads | The old file stays; a key that cannot be stored is an error |
+| Approval rules | The core matches. It adds a rule on "always"; `approve.py` prunes. Both hold the same file lock and re-read inside it | The old file stays; an unreadable file is an error, never an empty list |
+| Checkpoints | The core creates and prunes; `rewind.py` restores, undoes and prunes after its own snapshots. One shadow git repository; locks are per process and git's own lock covers the rest | A stale git lock is removed after ten minutes (R709). A rewind that cannot save the present does nothing; a failed undo can be repeated (R715) |
+| Spending totals | The engine prices and adds, under a file lock; the core only reports tokens. Not reconciled with the provider | An unreadable ledger stops, and is not replaced (R712) |
+| Secret allowlist | The core hashes (SHA-256) what is allowed during a turn and hands it back with `done`; the engine stores it in `config.yaml` and sends the set with each turn | The old file stays. Another running Aurora sees it at its next start |
 
 Every one of these files is written atomically: `paths.write_text_atomic`
 for text (R146a) and `paths.write_bytes_atomic` for the key store (R201).
@@ -425,8 +521,8 @@ be shared between machines (providers, the model list, feature defaults).
 such as which model you last used on this machine. A new stored setting has
 to pick one; ask "does this make sense on every machine?".
 
-The allowlist matches normalized command words (`approve._norm_command`,
-which splits with `shlex` and expands `~`), not raw strings. `bash ~/x.sh`,
+The core matches normalized command words (`aurora-storage` `rules.rs`, R704:
+split as `shlex` does, with `~` expanded), not raw strings. `bash ~/x.sh`,
 `bash "/home/me/x.sh"` and `bash /home/me/x.sh` must all match one saved
 rule. This was a real bug: each spelling was a different string, so "always
 allow" never fired for the next spelling the model happened to use.
@@ -439,8 +535,8 @@ chosen set of read-only commands (`find`, `ls`, `tree`, `grep`, `cat` and
 others) that was too strict: "always allow" on one path never covered the
 same command on a different path in another project, which looked like "the
 allowlist doesn't persist" even though the file was fine. For a
-`SAFE_COMMANDS` entry, `add_rule()` stores just the command name and
-`is_allowed()` matches it whatever the arguments, unless the call uses one of
+`SAFE_COMMANDS` entry, the core stores just the command name and
+matches it whatever the arguments, unless the call uses one of
 that command's writing flags (see FEATURES.md).
 
 The OS keyring lives outside `AURORA_HOME` (R60). It's the macOS Keychain or
@@ -467,8 +563,8 @@ deleted real Keychain entries before.
 - The worker thread (`Tui._worker`) runs one loop that takes submitted lines
   from `self._inbox` and calls `ui._send_turn` or `_handle_command` (R96f;
   `_send_turn` directly, not through a per-turn wrapper thread, see below).
-  `Engine.send()` and the whole agent loop run here. This thread may block on
-  the network or on `ask()` and `select_menu()`, which hand the question to
+  `Engine.send()` runs here and talks to the core process for the whole turn.
+  This thread may block on the core or on `ask()` and `select_menu()`, which hand the question to
   the UI thread through a `queue.Queue`.
 - The side worker thread (`Tui._side_worker`, R245, R253) is a second
   consumer. `_route_submitted_line` feeds it, and only while the main worker
@@ -492,7 +588,7 @@ deleted real Keychain entries before.
     stopped thinking.
   - R255 found three more on a path with no second thread at all. The
     one-off side requests (the approval prompt's Explain, the commit draft,
-    the compaction summary) each borrowed `provider.on_think`, which `send()`
+    the compaction summary, which is the core's since R706) each borrowed `provider.on_think`, which `send()`
     sets per turn, so their reasoning showed up in the running turn's
     thinking row. Being on the same thread isn't the same as sharing the
     turn's context: the rule is about what the turn owns, not about
@@ -564,7 +660,8 @@ exactly one writer.
 This feature touches every layer above, so it's a good template for the
 next similar one.
 
-- `secrets.py` only detects and redacts; it has no UI and no I/O:
+- `secrets.py` redacts and has no UI; its `scan` asks the core, the only scanner
+  (`crates/aurora-core/src/secrets.rs`, R707):
   `scan(text) -> list[Match]`, `redact(text, matches) -> str` and
   `preview(matches) -> str`. The preview summarizes the kinds and counts and
   never shows the secret itself, not even in the challenge. Detection has
@@ -578,24 +675,18 @@ next similar one.
     once, as `"GUID/UUID"`. It skips hex-only strings (git SHAs, MD5 and SHA
     digests) on purpose, because they're a common false positive.
   - Source code and word-shaped names are skipped (R328).
-- There are three main scan points, chosen so the session log always matches
-  what was sent, with no separate check for the log:
-  - `Engine.send()` scans `user_text` before it enters `messages` and the
-    log.
-  - The tool loop in `agent.py` scans each tool's raw output before
-    `_finish()`, which is before `on_tool_result` and before it becomes a
-    `tool_result_message`. This covers every tool the same way, including
-    read-only ones such as `read_file` and `grep` that never go through the
-    approval prompt.
-  - `run_command`'s own command string is scanned just before it runs. This
-    one is deliberately different: it only calls `notify()`. It never
-    challenges, blocks or redacts, because a command usually needs its real
-    argument (a real key in a curl header) to work, so changing it would
-    break it, and blocking would repeat the approval the call already
-    passed. No other tool's arguments are scanned before running; a
-    `write_file`'s content is checked when it's later read back with
-    `read_file`, through the normal output scan.
-- A fourth scan point is the `/commit` draft (R284). The staged diff is new
+- The scan points are chosen so the session log always matches what was sent,
+  with no separate check for the log:
+  - `Engine.send()` scans `user_text` before it enters `messages` and the log.
+  - The core scans the model's reply, and the content of a `write_file`,
+    `edit_file` or `apply_patch` call before it runs.
+  - The core scans each tool's output before it's shown, logged or sent back
+    to the model, including read-only tools that never ask for approval.
+  - The core scans a `run_command` or `wait_until` command just before it
+    runs. This one only gives a notice. It never challenges, blocks or
+    redacts, because a command usually needs its real argument to work, and
+    blocking would repeat the approval the call already passed.
+- One more scan point is the `/commit` draft (R284). The staged diff is new
   content from disk sent to the provider, so `ui._commit_cmd` scans exactly
   what `draft_message` would send and runs the same challenge. Stop means no
   draft; redact sends the redacted diff.
@@ -604,13 +695,10 @@ next similar one.
   bidirectional or zero-width character into a visible escape (`\x1b`,
   `‮`) in everything the prompt prints. SGR colour codes are otherwise
   kept, and SGR 8 (conceal) could hide the end of a command being approved.
-- Turning the feature on or off changes what the engine passes in, not a
-  branch inside `agent.py`. `Engine` passes
-  `AgentCallbacks.secret_challenge=fe.secret_challenge` only when
-  `self.redact_secrets` is true and `None` otherwise, and the loop's
-  `if cb.secret_challenge:` check skips scanning entirely. When the feature
-  is off it costs nothing, and `agent.py` never needs to know about the
-  config.
+- Turning the feature off costs nothing: the engine does not scan, the core
+  skips its checks, and `AgentCallbacks.secret_challenge` is `None`. The core
+  reads `runtime.redact_secrets` only when it starts, so `/redact on|off`
+  reaches the prompt check at once and the core's checks with its next start.
 - There's one challenge per block, not per match. A `.env` file with ten
   keys produces one `secret_challenge(context, matches)` call with all of
   them, and the answer (keep, redact, stop, always) applies to every match in
@@ -629,19 +717,20 @@ next similar one.
   `send()` and the agent loop only ever see the original three answers.
   `Engine.__init__` loads the saved hashes into `self.secret_allowlist` and
   passes them to every `secrets.scan(text, allowlist)` call (directly in
-  `send()`, and through `AgentCallbacks.secret_allowlist` in the agent loop).
+  `send()`; the core gets the hashes with each turn).
   `scan()` drops any match whose hash is in the set before it's shown.
   Manage the list with `/redact allowlist [clear]`.
 
 ## 8. The agent loop's one limit: steps (R6, R9)
 
-`agent.run_turn()` checks once per round, while handling tool calls:
-`if iteration >= checkpoint: cb.ask_continue(iteration)`. It only fires when
-the model keeps calling tools. After each check the limit is set again
+The core checks once per round, when the reply has tool calls: at `checkpoint`
+rounds it asks the front end to continue. It only fires when the model keeps
+calling tools. After each check the limit is set again
 (`checkpoint = iteration + max_iterations`), so continuing gives one more
 full interval before the next question, rather than asking every round.
 
-This is the only limit on looping. A time-based limit (`max_wait` and
+This is the limit on looping that asks (the spend limit and the stop after
+repeated identical rounds end a turn on their own). A time-based limit (`max_wait` and
 `ask_wait`, R61) once existed alongside it, but it fired on elapsed time even
 when the model wasn't looping, so one long but normal reply (a big local
 model, a slow network) got a "still working, continue?" question. It was

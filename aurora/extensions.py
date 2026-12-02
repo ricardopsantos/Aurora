@@ -1,6 +1,6 @@
 """User/bundled extensions (R119): drop a `.py` file into
 `AURORA_HOME/extensions/` and its tools become callable by the model — the
-SAME `SPEC`/`RUNNERS` shape `aurora/context.py` and the bundled extensions
+SAME `SPEC`/`RUNNERS` shape `aurora/tools.py` and the bundled extensions
 already use internally, so writing one is "write a normal Aurora tool
 module," not a new API to learn. The simplest possible extension:
 
@@ -105,7 +105,7 @@ def _load_module(path: Path):
     return module
 
 
-def discover(engine=None) -> tuple[list[dict], dict, list[str]]:
+def discover(engine=None, user: bool = True) -> tuple[list[dict], dict, list[str]]:
     """All extension tools, static + dynamic (`register(engine)`) combined,
     plus any load/register failures as plain strings — never printed here
     (this module has no UI toolkit access, R25/R90a: engine-side code never
@@ -117,7 +117,7 @@ def discover(engine=None) -> tuple[list[dict], dict, list[str]]:
     specs: list[dict] = []
     runners: dict = {}
     warnings: list[str] = []
-    for d in _dirs():
+    for d in _dirs()[:None if user else 1]:
         if not d.is_dir():
             continue
         for path in sorted(d.glob("*.py")):
@@ -156,3 +156,17 @@ def discover(engine=None) -> tuple[list[dict], dict, list[str]]:
                                f"{e.__class__.__name__}: {e}")
                 continue
     return specs, runners, warnings
+
+
+def discover_user(cfg: dict, box=None) -> tuple[list[dict], dict, list[str]]:
+    """R721: the user's extensions, listed by a host process: their code never runs in this one. The runners are
+    placeholders; the core calls the tools."""
+    d = aurora_home() / "extensions"
+    if not d.is_dir() or not any(not p.name.startswith("_") for p in d.glob("*.py")):
+        return [], {}, []
+    from . import exthost
+    specs, warnings = exthost.listing([str(d)], cfg, box)
+
+    def elsewhere(**_):
+        raise RuntimeError("extension tools run in the core")
+    return specs, {s["name"]: elsewhere for s in specs}, warnings

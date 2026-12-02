@@ -27,7 +27,7 @@ Commands you type yourself in bash mode (`!`) are never boxed: it is your
 terminal.
 
 Config (`runtime:` in config.yaml):
-  sandbox: web          # web (default): commands from the web page; all: the terminal's too; off
+  sandbox: all          # all (default): the web page's and the terminal's commands; web: the web page's only; off
   sandbox_network: true # false: no network inside the box (only loopback is gone too)
   sandbox_writable: []  # more folders the box may write (e.g. ~/repositories)
   sandbox_hide: []      # more files or folders the box must not see
@@ -252,6 +252,11 @@ def _probe(p: Policy) -> tuple[bool, str]:
     finally:
         shutil.rmtree(probe_ws, ignore_errors=True)
         shutil.rmtree(hidden_dir, ignore_errors=True)
+        for d in (probe_ws, hidden_dir):        # R636: bwrap made their mount points in the box's own /tmp
+            try:
+                (Path(p.aurora_home) / "sandbox" / "tmp" / Path(d).name).rmdir()
+            except OSError:
+                pass
 
 
 def policy_from(runtime: dict, aurora_home: str) -> Policy:
@@ -263,5 +268,8 @@ def policy_from(runtime: dict, aurora_home: str) -> Policy:
 
 
 def mode_from(runtime: dict) -> str:
-    m = str(runtime.get("sandbox", "web")).strip().lower()
-    return m if m in MODES else "web"
+    v = runtime.get("sandbox", "all")
+    if v is False:  # R606: YAML reads an unquoted `off` as false
+        return "off"
+    m = str(v).strip().lower()
+    return m if m in MODES else "all"

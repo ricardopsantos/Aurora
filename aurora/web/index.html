@@ -83,7 +83,9 @@ main{width:100%;max-width:1040px;margin-inline:auto;padding:var(--sp);display:fl
 .msg.md table{border-collapse:collapse;display:block;overflow-x:auto}
 .msg.md th,.msg.md td{border:1px solid var(--line);padding:4px 8px;text-align:left}
 .msg.md th{background:var(--panel)}
+.msg.md th,.msg.md td{overflow-wrap:normal;word-break:normal}
 .msg.note{color:var(--dim);font-size:var(--fs-secondary);background:none;border-style:dashed}
+.msg.note.blocked{text-align:left;white-space:normal}.msg.note.blocked pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.msg.note.blocked .act span{display:inline}
 .msg.err{color:var(--bad)}
 .msg pre{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--sp-half);overflow-x:auto;white-space:pre;margin:var(--sp-half) 0 0}
 .msg code{font-family:var(--font-mono);font-size:var(--fs-mono)}
@@ -97,7 +99,6 @@ body.hide-tools details.tool{display:none}
 #live-think{margin:0;max-height:40vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--sp-half);font-family:var(--font-mono);font-size:var(--fs-mono)}
 #live-line::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--warn);animation:pulse 1.2s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:.25}50%{opacity:1}}
-@media (prefers-reduced-motion:reduce){#live::before{animation:none}}
 details{border:1px solid var(--line);border-radius:var(--r-md);background:var(--panel);padding:4px 8px;font-size:var(--fs-secondary)}
 details summary{cursor:pointer;color:var(--dim);overflow-wrap:anywhere}
 details pre{margin:var(--sp-half) 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
@@ -123,7 +124,7 @@ aside h2.cap[aria-expanded=false]::before{transform:rotate(-90deg)}
 aside h2.cap:hover{color:var(--fg)}
 aside .fold-body{display:flex;flex-direction:column;gap:var(--sp-half);padding:0 var(--sp) var(--sp)}
 aside section.folded .fold-body{display:none}
-aside .cmds{flex-direction:row}
+aside .cmds{display:flex;flex-direction:row;gap:var(--sp-half)}
 aside .cmds .btn{flex:1 1 0;min-width:0;padding-inline:var(--sp-half)}
 .opt{display:flex;align-items:center;gap:var(--sp-half);cursor:pointer;padding:4px 0}
 .opt input{flex:none;margin:0;width:16px;height:16px;min-height:0;accent-color:var(--accent)}
@@ -146,9 +147,11 @@ aside .cmds .btn{flex:1 1 0;min-width:0;padding-inline:var(--sp-half)}
 #view-body{overflow:auto;background:var(--view);border:1px solid var(--line);border-radius:var(--r-sm);padding:var(--sp-half) var(--sp);flex:1 1 auto;min-height:0}
 #sessions .cur code{color:var(--accent);font-weight:600}
 @media (max-width:768px),(pointer:coarse){.btn,input,textarea{min-height:44px}main{padding:var(--sp-half)}.token-row{max-width:none}}
+@media (max-width:480px){form#send{flex-wrap:wrap;justify-content:flex-end}form#send textarea{flex:1 0 100%}header{flex-wrap:nowrap;overflow-x:auto}header>*{flex:none;white-space:nowrap}}
 @media (max-width:768px){aside{position:fixed;top:0;bottom:0;left:0;height:auto;z-index:20;box-shadow:var(--shadow);overflow-y:auto}}
 @media (max-width:768px){header>*{order:2}header h1,header #auto-tag{order:1}}
 @media (max-width:768px),(pointer:coarse){#live-line,#status{min-height:44px}label.tag,#sid,details summary{min-height:44px;display:flex;align-items:center}label.tag input,.tag input{width:20px;height:20px}.token-row input{font-size:16px}#sessions div[role=button]{min-height:44px;align-items:center}aside h2.cap,.opt{min-height:44px}.opt input{width:20px;height:20px}}
+@media (prefers-reduced-motion:reduce){#live-line::before{animation:none}}
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}aside h2.cap::before{transition:none}}
 </style>
 </head>
@@ -175,15 +178,17 @@ aside .cmds .btn{flex:1 1 0;min-width:0;padding-inline:var(--sp-half)}
   </section>
   <section data-fold="commands">
     <h2 class="cap fold" role="button" tabindex="0" aria-expanded="true">Commands</h2>
-    <div class="fold-body cmds">
-      <button class="btn cmd" type="button" data-cmd="clear" title="Wipe the history and start fresh">Clear</button>
-      <button class="btn cmd" type="button" data-cmd="compact" title="Fold older messages into a summary">Compact</button>
-      <button class="btn cmd" type="button" data-cmd="context" title="Show the context used">Context</button>
-    </div>
+    <div class="fold-body">
+      <div class="cmds">
+        <button class="btn cmd" type="button" data-cmd="clear" title="Wipe the history and start fresh">Clear</button>
+        <button class="btn cmd" type="button" data-cmd="compact" title="Fold older messages into a summary">Compact</button>
+        <button class="btn cmd" type="button" data-cmd="context" title="Show the context used">Context</button>
+      </div>
       <div class="cmds">
         <button class="btn cmd" type="button" id="diff-btn" title="Show what the last turn changed">Diff</button>
         <button class="btn cmd" type="button" id="undo-btn" title="Revert just the last change (asks first)">Undo</button>
       </div>
+    </div>
   </section>
   <section data-fold="options">
     <h2 class="cap fold" role="button" tabindex="0" aria-expanded="true">Options</h2>

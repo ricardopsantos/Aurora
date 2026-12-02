@@ -6,6 +6,7 @@ use crate::types::{ToolCall, ToolSpec, TurnResult};
 
 /// One model request: the running history (provider-native messages, as in
 /// Python), the system prompt and the tools on offer.
+#[derive(Clone)]
 pub struct TurnRequest<'a> {
     pub model: &'a str,
     pub messages: &'a [Value],

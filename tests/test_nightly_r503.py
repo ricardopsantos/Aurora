@@ -26,7 +26,7 @@ def test_a_failing_step_fails_the_night_and_the_rest_still_run(tmp_path):
     log = next((home / ".cache" / "aurora-nightly").glob("*.log")).read_text()
     assert "!! FAILED: cargo clippy" in log and log.rstrip().endswith("result: FAIL") and "commit abc123" in log
     c = calls.read_text()
-    assert "AURORA_CORE=python ./.venv/bin/python -m pytest" in log
+    assert "AURORA_CORE" not in log                     # R700: one loop, one run
     for want in ("git pull", "cargo build", "cargo test", "python -m pytest -q -p no:cacheprovider\n", "test_live_r502.py"):
         assert want in c, want
     env.pop("AURORA_LIVE")

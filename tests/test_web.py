@@ -17,6 +17,7 @@ from aurora.providers.base import ToolCall, TurnResult
 from aurora.web import core as web_core
 from aurora.web import server as web_server
 from aurora.web.core import WebSession
+from tests import loop
 from tests.test_core import FakeProvider
 
 CFG = """
@@ -268,16 +269,34 @@ def test_commands_are_refused_while_a_turn_runs(app):
     app.s.busy = False
 
 
-def test_a_turn_ending_at_90_percent_clears_the_history_with_a_note(app, monkeypatch):
+def _full(app, monkeypatch):
     import dataclasses
     real = app.e.context_stats
     monkeypatch.setattr(app.e, "context_stats", lambda: dataclasses.replace(real(), used=95, limit=100))
+
+
+def _notes(app):
+    return " ".join(e.get("text", "") for e in app.s.events if e["type"] == "notify")
+
+
+def test_r645_a_full_turn_with_auto_compact_off_keeps_the_history_and_says_so(app, monkeypatch):
+    app.e.auto_compact = False
+    _full(app, monkeypatch)
     assert call(app, "/api/send", {"text": "hello"})[0] == 200
     assert wait_for(lambda: "done" in types(app))
-    assert app.e.messages == [] and "error" not in " ".join(e.get("text", "") for e in app.s.events)
-    note = [e for e in app.s.events if e["type"] == "notify" and "history cleared" in e.get("text", "")]
-    assert note and "95% full" in note[0]["text"]
-    assert "reset" not in types(app)          # the page keeps showing the chat
+    assert [m for m in app.e.messages if m.get("role") == "user"][0]["content"] == "hello"
+    assert "95% full" in _notes(app) and "nothing was removed" in _notes(app)
+
+
+def test_r645_a_full_turn_with_auto_compact_on_summarises(app, monkeypatch):
+    app.e.auto_compact, app.e.compact_keep_recent_tokens = True, 1
+    app.e.auto_compact_threshold_pct = 200      # keep the engine's own fold out of the way
+    loop.summaries(monkeypatch, app.e, lambda *a, **k: "SUMMARY")
+    app.e.messages.extend([{"role": "user", "content": "old " * 50}, {"role": "assistant", "content": "ok"}])
+    _full(app, monkeypatch)
+    assert call(app, "/api/send", {"text": "hello " * 20})[0] == 200
+    assert wait_for(lambda: "done" in types(app))
+    assert "SUMMARY" in str(app.e.messages) and "2 older messages were summarised" in _notes(app)
 
 
 def test_a_turn_well_below_90_percent_keeps_the_history(app, monkeypatch):
@@ -286,7 +305,7 @@ def test_a_turn_well_below_90_percent_keeps_the_history(app, monkeypatch):
     monkeypatch.setattr(app.e, "context_stats", lambda: dataclasses.replace(real(), used=50, limit=100))
     assert call(app, "/api/send", {"text": "hello"})[0] == 200
     assert wait_for(lambda: "done" in types(app))
-    assert app.e.messages and not any("history cleared" in e.get("text", "") for e in app.s.events)
+    assert app.e.messages and not any("% full" in e.get("text", "") for e in app.s.events)
 
 
 def test_sessions_list_marks_the_current_one_with_a_short_id(app):
@@ -573,7 +592,7 @@ def test_r376_resume_makes_a_past_session_live_and_draws_its_history(app):
     assert wait_for(lambda: "done" in types(app))
     old = call(app, "/api/state")[1]["session_id"]
     from aurora.session import Session
-    app.e.reset(); app.e.session = Session()          # a different live session, as after a restart
+    app.e.reset(forget=False); app.e.session = Session()          # a different live session, as after a restart
     assert call(app, "/api/state")[1]["session_id"] != old
     code, d = call(app, "/api/resume", {"id": old})
     assert code == 200, d
@@ -624,7 +643,8 @@ def test_r376_page_has_resume_diff_and_undo_controls():
     js = (d / "app.js").read_text()
     for name in ("index.html", "index_paper.html", "index_v2.html"):
         html = (d / name).read_text()
-        for i in ("view-resume", "diff-btn", "undo-btn", "cf-title", "cf-text", "cf-pre"):
+        own = () if name == "index_v2.html" else ("diff-btn", "undo-btn")     # R628: there they are in the Commands window
+        for i in ("view-resume", *own, "cf-title", "cf-text", "cf-pre"):
             assert f'id="{i}"' in html, (name, i)
     assert "'/api/resume'" in js and "'/api/undo'" in js and "'/api/diff'" in js and "case 'history'" in js
 
@@ -837,7 +857,7 @@ def test_r383_folders_flat_one_chat_one_folder_and_deleting_one_hides_its_chats(
 
 
 def test_r383_the_store_survives_a_restart_and_a_corrupt_file(app):
-    from aurora.web import folders
+    from aurora import folders
     fid, _ = folders.create("Keep")
     assert [f["name"] for f in folders.view()["folders"]] == ["Keep"]
     folders._file().write_text("{not json")
@@ -953,7 +973,7 @@ def test_r389_notes_create_save_list_read_delete_and_survive_bad_input(app):
     nid = d["id"]
     assert code == 200 and len(nid) == 12
     first = call(app, "/api/notes")[1]["notes"][0]
-    assert first == {"id": nid, "title": "Shopping list", "preview": "milk eggs", "updated": first["updated"], "created": first["created"], "type": "personal"}   # R422: every note has a type; R467: and its creation time
+    assert first == {"id": nid, "title": "Shopping list", "summary": "", "preview": "milk eggs", "updated": first["updated"], "created": first["created"], "type": "personal", "default": False, "tokens": first["tokens"]}   # R422: every note has a type; R467: and its creation time
     assert call(app, "/api/notes/" + nid)[1]["text"] == "milk\neggs"
     assert (app.tmp / "home" / "web-notes" / f"{nid}.txt").read_text() == "milk\neggs"           # plain .txt on disk
     assert call(app, "/api/notes/save", {"id": nid, "title": "", "text": "x"})[0] == 200
@@ -977,9 +997,7 @@ def test_r390_menu_is_dropdowns_and_commands_sit_beside_send():
     assert 'data-fold="commands"' not in page                                     # no second copy in the Menu
     crow = page.split('class="crow"')[1].split("</form>")[0]
     assert 'id="cmd-btn"' in crow and crow.index('id="cmd-btn"') < crow.index('id="go"')
-    menu = page.split('id="cmd-menu"')[1].split("</div>")[0]
-    for cmd in ('data-cmd="compact"', 'data-cmd="context"', 'id="diff-btn"', 'id="undo-btn"', 'id="load-ctx"', 'data-cmd="clear"'):
-        assert cmd in menu
+    assert 'id="cmd-menu"' not in page and 'data-cmd=' not in page and '<dialog id="more"' in page     # R628: one window
     js = (d / "app.js").read_text()
     assert "$('cmd-btn')" in js and "$('notes-btn')" in js and 'id="notes-btn"' in page and '<dialog id="notes"' in page
 

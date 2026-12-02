@@ -24,9 +24,9 @@ def test_r426_idle_wakes_and_save_as_note_downloads(browser, app, w, h, mobile):
         page.click("#model"); page.locator("#model-menu button").nth(1).click()   # entry 1 is `local`
     page.wait_for_selector(".msg.note:has-text('awake: qwen3-9b.gguf')")
     page.fill("#text", "capital of France?"); page.click("#go")
-    page.wait_for_selector(".acts button:has-text('Save as note')")
+    page.wait_for_selector(".acts button:has-text('Save (full chat) as note')")
     with page.expect_download() as dl:
-        page.click(".acts button:has-text('Save as note')")
+        page.click(".acts button:has-text('Save (full chat) as note')")
     assert dl.value.suggested_filename.endswith(".html")
     page.wait_for_selector(".msg.note:has-text('saved as a note')")
     assert len(call(app, "/api/notes")[1]["notes"]) == 1

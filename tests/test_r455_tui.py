@@ -6,6 +6,7 @@ import pytest
 from aurora import agent, tui, ui
 from aurora.providers.openai_compat import _is_lan_host
 from tests.test_tui import _FakeEngine
+from tests import loop
 
 
 @pytest.fixture
@@ -50,7 +51,7 @@ def test_connection_failure_advice_names_ollama_for_an_ollama_provider(monkeypat
     notes = []
     cb = _cb()
     cb.notify = notes.append
-    agent.run_turn(_Dead(), "m", [{"role": "user", "content": "hi"}], "", cb, 3, True)
+    loop.run_turn(_Dead(), "m", [{"role": "user", "content": "hi"}], "", cb, 3, True)
     text = "\n".join(notes)
     assert "ollama serve" in text and "llama.cpp" not in text
     assert diagnose  # imported for the module under test

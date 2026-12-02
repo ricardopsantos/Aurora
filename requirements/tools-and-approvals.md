@@ -550,7 +550,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
     **Test:** `tests/test_deepdive_20261022.py::test_keep_on_tool_output_is_remembered_for_the_session`.
 
 82. **R334 — "allow for this session" at the approval prompt.** The choice was
-    once or forever, so the the server allowlist grew to 343 rules. A new `t` answer
+    once or forever, so the server allowlist grew to 343 rules. A new `t` answer
     ("Allow for this session only (not saved)") runs the call and keeps the rule
     in memory (`approve._SESSION_RULES`), built by the same `_rule_for` — so every
     R149/R319 scoping rule applies — and gone when Aurora exits. `/allowlist`
@@ -664,7 +664,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   a stored `web_auto_approve: true` does, and an unreadable state file means off. Docs (README, FEATURES, CHANGELOG,
   REQUIREMENTS_OVERVIEW) say so. Tests: `tests/test_audit_r470.py` (`test_r474_*`), `tests/test_web.py`.
 
-- **R475 — The model's shell commands run in a sandbox (owner, 2026-11-24, after an outside review: "stronger
+- **R475 — The model's shell commands run in a sandbox (default `all` since R606) (owner, 2026-11-24, after an outside review: "stronger
   sandboxing and command execution isolation").** A command the model ran had everything the user has: ssh keys,
   `/etc/environment`, Aurora's keys, the Docker socket (root on the host), `systemd --user` and tmux (a way to start a
   process that outlives any check), and `~/.bashrc` or `.git/hooks` to plant something that runs later. Only the
@@ -706,7 +706,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   Python client. The in-process loader is unchanged. Tests: `tests/test_exthost_r477.py` (a subprocess host; the same
   tools as the in-process loader; the bundled lint extension loads behind the boundary).
 
-- **R481 — The Rust core's first tools: files and commands (owner, 2026-11-24).** `aurora-tools` has `read_file`
+- **R481 — The Rust core's first tools: files and commands (the rest came with R483–R491) (owner, 2026-11-24).** `aurora-tools` has `read_file`
   (whole, `offset`/`limit`, `tail`, the 200 000-byte cap), `list_dir`, `write_file` and `edit_file` (an existing
   file keeps its mode; a CRLF file stays CRLF, R269; `old` must be unique unless `replace_all`), and `run_command`
   (bash, its own process group, secret variables left out, R448; the head and the tail of long output, R310; a
@@ -749,7 +749,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   repository files; `tests/test_rust_compat_r482.py` stops the same scripted run in both Aurora's at a secret in the
   prompt, in written content and in tool output.
 
-- **R485 — The Rust core boxes the model's commands as Python does (R475) (owner, 2026-11-25).** `aurora-tools::sandbox`
+- **R485 — The Rust core boxes the model's commands as Python does (R475; default `all` since R606) (owner, 2026-11-25).** `aurora-tools::sandbox`
   ports the Linux half of `aurora/sandbox.py`: the machine read-only under bubblewrap with the workspace, Aurora's
   `workspace/`, `~/.cache`, `runtime.sandbox_writable` and a private kept `/tmp` writable; `~/.ssh` and the other secret
   places, `runtime.sandbox_hide`, the container sockets, the user runtime dir and Aurora's own home (apart from `skills/`
@@ -803,7 +803,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   Every `mcp_*` call asks for approval. `web_fetch` asks for a non-public or data-carrying URL: R283's check is
   ported to Rust (`aurora-tools::url`) and makes no DNS query. Load failures and MCP startup errors are printed as
   `· warning` lines, as in Python. A host that cannot start costs only the extension tools. Cancelling a running
-  extension call stops the host, because v1 has no cancel method. The host's `register(engine)` view gains `web`,
+  extension call stops the host, because v1 has no cancel method (it has one since R660). The host's `register(engine)` view gains `web`,
   `models` and `extension_warnings`, which the bundled extensions read.
   Tests: `cargo test -p aurora-tools url`; `tests/test_rust_ext_r495.py` (same tool specs and results as Python, an
   extension that fails to load is reported, web tools hidden when turned off); `tests/test_rust_compat_r482.py`
@@ -822,7 +822,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   `Engine.send`. Python keeps everything around the turn: secret check of the prompt, budgets, compaction before the
   prompt, session records, costs and the front end. Rust runs the loop: model requests, tools, the approval gate and
   rules, checkpoints, mid-turn compaction and extensions. The TUI, classic REPL and headless runs need no change. The
-  default stays `python`. A turn that the Rust core cannot run yet goes to the Python loop with a `· this turn runs on
+  default stays `python` (Rust since R508, the only loop since R700). A turn that the Rust core cannot run yet goes to the Python loop with a `· this turn runs on
   the Python core (why)` notice: the web page (path guard R450 and command box R475 are Python-only; rule 4), plan
   mode, pictures, a missing `aurora-rs`. `AURORA_RS` names the binary. The `tool_result` event carries the call's
   arguments. A call skipped without being considered now logs `args: {}` in Rust too, as Python's `_skip` does. A
@@ -884,3 +884,59 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   sent (unless the URL itself was approved as private). The peer check stays as a second line. When an environment
   proxy carries the request, the peer is the proxy, so that check is skipped instead of blocking every page; the
   pre-request check still applies. Tests: `tests/test_review_r509_r512.py`.
+
+## R605 - "Explain" at the approval gate works on the Rust core (found in the 2026-11-28 documentation review)
+
+The gate's `e` answer (R103: a model-written account of what the pending call will do, then the same question
+again) worked only on the Python loop. On the Rust core, the default since R508, the menu still offered it and then
+said "explanations are not available on the Rust core yet" (deliberate difference D8). Python's front end, which
+asks the question, now answers `e` itself with the same tool-free side completion on the turn's provider and model
+(`agent._explain_tool_call`), shows it, and asks again; the core receives only the final answer, so
+`aurora-core/1` is unchanged. D8 is marked resolved in `documents/migration/06-DELIBERATE-DIFFERENCES.md`.
+
+Tests: `tests/test_core.py::test_agent_explain_option_asks_the_model_then_reasks` and
+`::test_agent_explain_can_loop_more_than_once` no longer carry `python_loop`, so they run on both loops (they fail on
+the Rust loop without the fix).
+
+## R606 - The command sandbox is on in the terminal too, by default (owner, 2026-11-29)
+
+`runtime: sandbox:` MUST default to `all` (absent or unknown value), in the Python and the Rust core. `web` and `off`
+keep their meaning, and an unquoted YAML `off` (read as false) MUST turn it off (it used to select `web`). Where the
+sandbox trial run fails, commands run unboxed as before (approval rules unchanged) and the start-up warnings MUST say so.
+Commands typed in bash mode stay unboxed.
+
+Tests: `tests/test_sandbox_mcp_r606.py`, `aurora-tools::sandbox` unit tests.
+
+## R607 - A dead MCP server is restarted once (owner, 2026-11-29)
+
+A server killed for a timeout, or that exited, MUST be started again by the next call to one of its tools, at most once
+per session. The failed call is not repeated. A server Aurora closed is not restarted.
+
+Tests: `tests/test_sandbox_mcp_r606.py`.
+
+## R608 - An MCP server can be sandboxed (owner, 2026-11-29)
+
+`sandbox: true` on an `mcp_servers` entry MUST run that server inside the R475 box (same policy as commands, the
+workspace writable). If the box does not work here, or the value is not a boolean, the server MUST NOT be started and a
+warning says why.
+
+Tests: `tests/test_sandbox_mcp_r606.py`.
+
+## R610 - The model is told which document tools are installed (owner, 2026-11-29)
+
+The system prompt ends with a `Tools:` line naming only the converters found on this machine (LibreOffice,
+Chromium/Chrome, poppler, qpdf, pandoc, ImageMagick, ocrmypdf, ffmpeg, qrencode, exiftool, and pandas + openpyxl in
+the system python3), each with a command that works inside Aurora's sandbox: Chromium runs with `--no-sandbox` and a
+writable `--user-data-dir`, and HTML goes to PDF through a browser, never LibreOffice. macOS app bundles are found
+too. With no tool installed the line is absent. `aurora-rs` builds the same line.
+
+Tests: `tests/test_web_tools_and_notes.py` (the `test_hint_*` cases), `tests/test_rust_hint_r610.py`.
+
+## R611 - install.sh offers the missing document tools, and seeds one built-in skill (owner, 2026-11-29)
+
+`install.sh` lists the optional tools that are missing and asks for each one `[y/N]` (default no); a yes installs
+that package only, and a tool already on PATH is not offered. On a brand-new Aurora (no notes at all) it adds a
+"Convert files" Skills note with nothing personal in it. A reinstall adds nothing, so a deleted default stays deleted
+and an Aurora already in use is left alone.
+
+Tests: `tests/test_web_tools_and_notes.py` (`test_install_sh_*`, `test_seed_defaults_*`).

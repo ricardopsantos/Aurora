@@ -1,11 +1,139 @@
 # Changelog
 
-Aurora's version is `2.0.<commits since the last published release>`. To see
-which version you're running, use `aurora --man` or
-`python3 -c "import aurora; print(aurora.__version__)"`. Older releases used
-`1.0.<n>` to `1.3.<n>`; the entries below keep the numbers they had. The
+Aurora's version is `3.0.<commits since the last published release>`. To see
+which version you're running, use `aurora --version`. Older releases used
+`1.0.<n>` to `1.3.<n>` (the Python loop) and `2.0.<n>` (Rust and Python); the entries below keep the numbers they had. The
 numbered requirements are in `CHANGELOG_TECHNICAL.md` (R1 to R293) and in
 `REQUIREMENTS.md` with `requirements/` (the newer ones).
+
+## 3.0.19 (2026-12-02)
+
+### Changed
+- **Aurora 3.0: the Python agent loop is removed.** Every turn runs in the Rust core
+  (`aurora-rs`); `runtime.core: python` and `AURORA_CORE` no longer do
+  anything. Without the core a turn fails with the install hint; `install.sh`
+  builds it or downloads it. (R700)
+- The core sits behind one interface (`aurora/turncore.py`), so it can be
+  replaced without touching the screens. (R701)
+- A core that hangs after Esc, or sends something unreadable, ends the turn
+  instead of holding it. (R703)
+- The approval rules are matched in the Rust core only; the Python copy is
+  removed. (R704)
+- Messages to and from the core have a size limit, and an unreadable one ends
+  the turn on either side. (R705)
+- Every compaction runs in the Rust core; with no core or no provider `/compact`
+  says why and removes nothing. (R706)
+- Every secret scan is the Rust core's; a prompt that cannot be scanned is not
+  sent. (R707)
+- The Python runners of the built-in tools are gone; the core runs them. (R708)
+- A killed checkpoint no longer stops every later one in that folder. (R709)
+- The unused Python copies of the patch engine, web path guard and approval diff
+  are gone. (R710)
+- A secret scan that fails or is interrupted never reads as clean; tokens next to
+  accents or colour codes, and cut-off private keys, are found. (R711)
+- The spend limit stops when it cannot be checked, and covers side questions,
+  compaction, commit drafts and `aurora-rs -t`. (R712)
+- The core protocol has written failure rules, tested on each side. (R713)
+- A hung or flooding extension cannot stop the core, and leaves nothing running. (R714)
+- A torn session line no longer swallows the next record; `/rewind` and `/undo`
+  survive a failure halfway. (R715)
+- `aurora-rs -t` shows no escape codes from the model; the two headless modes and
+  the storage owners are documented. (R717, R718)
+- Replies cut off before their usage arrives are counted by estimate, and a request
+  whose prompt alone would pass the spend limit is not started. (R720)
+- Your own extensions run in the command sandbox (Linux; `runtime.extension_sandbox:
+  false` turns it off), a call may take 10 minutes (`runtime.extension_timeout`),
+  and one that hangs while loading costs its own tools only. (R721)
+- Aurora starts faster and uses less memory: no pandas import at start (R722), the
+  extension host starts at its first call (R723), and httpx loads only when a
+  request needs it. (R724)
+- Web page: a reply interrupted by "send now" goes on right after it. (R719)
+- **Commands are sandboxed in the terminal too.** `runtime: sandbox:` now
+  defaults to `all`, so the model's commands there cannot read your ssh keys or
+  credentials (a `git push` over ssh by the model fails in the box). Set
+  `sandbox: web` for the old behaviour. Commands you type in bash mode are not
+  sandboxed. (R606)
+
+### Added
+- The model can search and read past chats (`session_search`, `session_read`),
+  by default only while a local model is in use: `runtime: session_recall:`
+  `local`, `all` or `off`. (R698)
+- An MCP server that dies or times out is restarted once, by the next call.
+  (R607)
+- Web: moving chats to folders is easier: a drop bar with New folder and Take
+  out, folders that open under a held chat, Undo, and a Move to folder menu for
+  touch and keyboard. (R637)
+- `sandbox: true` on an MCP server runs it inside the sandbox. (R608)
+- Web: a clearer Settings screen, with cards and switches. (R638)
+- Web: the Commands window has a Context section (usage meter, Compact, Clear,
+  auto-compact), and a compact status at its bottom instead of a page of its
+  own. (R641 to R644)
+- Web: the meter shows what fills the context and where Auto-compact acts, the
+  window updates while open, the top bar's meter opens it, and Compact asks
+  first. (R648 to R653)
+
+### Fixed
+- Web: a turn that ends with the context nearly full no longer wipes the
+  conversation; it is summarised, or left alone with a note when Auto-compact is
+  off. Compact changes nothing when no summary can be made, and Stop cancels it.
+  (R645 to R647)
+- Secrets in very large command output are masked again; a checkpoint never
+  touches your own Git index; a malformed denylist blocks instead of being
+  ignored; plus a dozen smaller fixes. (R657)
+- A misbehaving MCP server no longer crashes or hangs a turn; a bad number in
+  the config no longer blocks startup; cleared messages stay cleared on resume;
+  Ctrl+C in the plain prompt no longer quits Aurora. (R658)
+- What changed, Undo and Rewind work when a changed file is not UTF-8. (R659)
+- Rust core: Esc stops a running MCP or other extension call, and extension tools keep working afterwards. (R660)
+- The web config editor now masks secrets in headers, multi-line values, values with `#`, quoted keys and command arguments. (R661)
+- web_fetch asks before reaching a private IPv4 address written inside an IPv6 one. (R662)
+- `/context` keeps a turn that auto-compacted midway; manual corrections. (R663)
+- The web page refuses secret files whatever the letter case; Esc during a checkpoint no longer runs the call. (R664)
+- A retried or edited prompt no longer comes back when a chat is resumed, downloaded or shared. (R665)
+- Notes: text typed while another note loads is saved; a deleted note no longer comes back. (R666)
+- A long chat redraws after missed updates and says when its start is not shown. (R667)
+- Share link: "Done" is the main button, and the dialog says what is shared and until when. (R668)
+- Web: dragged text, messages waiting behind a refused token, late answers, double taps and the config editor behave. (R669)
+- Web server: a refused or chunked request no longer leaves its body to be read as another request. (R670)
+- Web: a share link no longer shows part of an attached file that contains the end-of-file marker. (R671)
+- Web: cleaner text from slides, OpenDocument and rich-text attachments. (R672)
+- Web: clicking the session id shows it when it cannot be copied. (R673)
+- Plan mode and turns with pictures run on the Rust core; switching plan mode on during a turn now holds there. Rebuild `aurora-rs` (`./install.sh`) after updating. (R674)
+- Web: searching chats keeps the chat title; the model menu works by keyboard; an offline message stays in view. (R675)
+- Web on a phone: tables scroll, the note toolbar is one row, and short screens and opened chat rows keep names readable. (R676)
+- Web: plainer approval box, search results and file tabs; a sleeping model is no longer red. (R677)
+- Web: a chat opens at its end, and errors are seen even behind a panel, in plain words. (R678)
+- Web: the keyboard keeps its place, and a phone's Back button closes what is open. (R679)
+- Web: short sideways screens, narrow note editors and the `/v1` page at 320 px fit. (R680)
+- Web: red delete buttons, 44 px touch targets, a shorter shared title and one way to write the context size. (R681)
+- Web: chat rows show their real age; the chat list says when it cannot load, and folders open at once. (R682)
+- Web: Send waits for attachments, refused messages come back, approvals are answered once, and long replies draw faster. (R683)
+- Web: notes save without reloading the list, and Copy works while viewing. (R684)
+- Web: Files shows loading and errors, thumbnails load as needed, and the offline copy opens properly. (R685)
+- Web: better dark-theme contrast, a browser bar that follows the theme, and named dialogs. (R686)
+- Web: smaller and fewer downloads, and fixes to uploads, previews and shared chats. (R687)
+- Web: the page no longer shows idle while the next reply runs, and retried messages keep saving files where the chat can show them. (R688)
+- Web: a resumed chat reads like it did live, and its last reply can be copied, edited or regenerated. (R689)
+- Web: Copy chat, the viewer and the prompt count leave out replaced prompts. (R690)
+- Web: editing a message keeps your draft, and a new chat or a server restart leaves no leftovers on the page. (R691)
+- Web: opening the page while the server is away now opens the right chat once it answers. (R692)
+- Web: smoother long code replies, clear messages for files that are too large, and small window fixes. (R693)
+- Web: better links and titles in shared chats, and fixes reading Word and PDF files. (R694)
+- Web: the offline cache no longer grows with every notes search. (R695)
+- Web: layout fixes on phones, tablets and the older pages. (R696)
+- Terminal: fixes to menus, drafts, cancelling, `\n` in shell commands and CRLF files in `/nano`. (R697)
+- Terminal: bootstrap prompts and tool approvals are shown whole before you agree. (R699)
+- Auto-compact with no summary from the model now removes nothing while the
+  chat still fits; it cuts older messages short only from 95% full, and says
+  so. (R654)
+- Web: the Files list no longer shows the wrong tab's files. (R655)
+- Web: the Commands window's status stays in view at the bottom. (R656)
+- A line injected into a running turn now reaches the model on the Rust core; it
+  was dropped. Ctrl+G injects in every terminal (macOS takes Ctrl+Space), and so
+  does a click on the "queued" note. (R639, R640)
+- A failed turn is never run twice, provider errors inside a stream are shown,
+  Rust file writes keep symlinks and modes, and many smaller web fixes. (R636)
+- An unquoted `sandbox: off` now turns the sandbox off. (R606)
 
 ## 2.0.1 (2026-11-27)
 
@@ -512,7 +640,7 @@ to it, so the client's failure modes matter more. Full detail in
   for Ns" row already does the same thing, for any past turn, not just the
   latest. Classic (non-TUI) sessions lose the ability to review past
   reasoning after the fact as a result.
-- The the model manager integration is removed — it required a `model-manager:` config
+- The model manager integration is removed — it required a `model-manager:` config
   block nobody had configured. Aurora's local-model support is unaffected.
 - `/model` add/remove, prompt caching, per-session `/cost`, concurrent
   read-only tool calls, and a 429 rate limit getting its own automatic

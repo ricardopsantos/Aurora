@@ -33,6 +33,17 @@ fn load_rules(path: &Path, prepopulate: bool) -> Result<Rules, String> {
     } else {
         Rules::new()
     };
+    // R657: a bucket that is not a list, or a rule that is not text (YAML reads a bare `yes` or `123` as another
+    // type), matched nothing: a deny rule written that way was silently off
+    for (k, v) in &data {
+        match v {
+            Value::Null => {}
+            Value::Array(rules) if rules.iter().all(Value::is_string) => {}
+            Value::Array(_) => return Err(format!("{}: {k}: every rule must be text (quote it)", path.display())),
+            _ => return Err(format!("{}: {k}: expected a list of rules", path.display())),
+        }
+    }
+    data.retain(|_, v| !v.is_null());
     if prepopulate {
         for k in ["run_command", "write_file", "edit_file", "apply_patch", "wait_until"] {
             data.entry(k.to_string()).or_insert_with(|| Value::Array(vec![]));
@@ -47,8 +58,12 @@ fn save_rules(path: &Path, data: &Rules) -> std::io::Result<()> {
 }
 
 pub fn deny_state(home: &Path) -> DenyState {
-    match load_rules(&home.join("denylist.yaml"), false) {
-        Err(e) => DenyState::Broken(e),
+    state_of(&load_rules(&home.join("denylist.yaml"), false))
+}
+
+fn state_of(loaded: &Result<Rules, String>) -> DenyState {
+    match loaded {
+        Err(e) => DenyState::Broken(e.clone()),
         Ok(m) => {
             let n: usize = m.values().map(|v| v.as_array().map_or(0, Vec::len)).sum();
             if n == 0 { DenyState::Empty } else { DenyState::HasRules(n) }
@@ -66,8 +81,9 @@ pub struct HomePolicy {
 
 impl HomePolicy {
     pub fn load(home: &Path) -> Self {
-        let state = deny_state(home);
-        let deny = load_rules(&home.join("denylist.yaml"), false).unwrap_or_default();
+        let loaded = load_rules(&home.join("denylist.yaml"), false);
+        let state = state_of(&loaded);
+        let deny = loaded.unwrap_or_default();
         let allow = load_rules(&home.join("allowlist.yaml"), true).unwrap_or_default();
         Self { home: home.to_path_buf(), allow: Mutex::new(allow), deny: Mutex::new(deny), session: Mutex::new(Rules::new()),
                state: Mutex::new(state) }
@@ -93,12 +109,12 @@ impl HomePolicy {
 }
 
 /// R531: an exclusive `flock` held until dropped; without the lock file the write goes ahead unlocked.
-struct FileLock {
+pub(crate) struct FileLock {
     _file: Option<std::fs::File>,
 }
 
 impl FileLock {
-    fn take(path: &std::path::Path) -> Self {
+    pub(crate) fn take(path: &std::path::Path) -> Self {
         use std::os::unix::io::AsRawFd;
         let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
         if let Some(f) = &f {
@@ -137,11 +153,11 @@ impl ApprovalPolicy for HomePolicy {
                 *self.allow.lock().expect("rules lock") = Rules::new();
             }
         }
-        let state = deny_state(&self.home);
-        if let DenyState::Broken(e) = &state {
-            notes.push(format!("denylist.yaml is unreadable ({e}) — blocking all gated tool calls until it's fixed"));
-        } else {
-            *self.deny.lock().expect("rules lock") = load_rules(&self.home.join("denylist.yaml"), false).unwrap_or_default();
+        let loaded = load_rules(&self.home.join("denylist.yaml"), false); // R657: read once, so state and rules agree
+        let state = state_of(&loaded);
+        match loaded {
+            Err(e) => notes.push(format!("denylist.yaml is unreadable ({e}) — blocking all gated tool calls until it's fixed")),
+            Ok(d) => *self.deny.lock().expect("rules lock") = d,
         }
         *self.state.lock().expect("state lock") = state;
         notes

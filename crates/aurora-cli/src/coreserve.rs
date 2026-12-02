@@ -9,7 +9,7 @@
 //!   → {"op":"turn","messages":[…],"prompt":…,"system":…,"auto_approve":…,"max_iterations":…,"compaction":{…}}
 //!   ← {"ev":"event","type":"text"|"think"|"tool_start"|"tool_result"|"usage"|"notice",…}
 //!   ← {"ev":"log","event":…,"data":{…}}          a session record for Python to write
-//!   ← {"ev":"approve"|"continue"|"secret"|"budget","id":N,…}  → {"op":"answer","id":N,"value":…}
+//!   ← {"ev":"approve"|"continue"|"secret"|"budget"|"plan"|"steer","id":N,…}  → {"op":"answer","id":N,"value":…}
 //!   → {"op":"cancel"}
 //!   ← {"ev":"done","messages":[…],"turn":{…}}
 //!
@@ -159,6 +159,10 @@ impl Provider for BridgeProvider {
 }
 
 struct CoreFrontend {
+    /// The adapter answers `steer` (R639); an older one does not, and asking it would hang the turn.
+    steer: bool,
+    /// The adapter answers `plan` (R674).
+    plan: bool,
     pending: Arc<Mutex<Pending>>,
     cancel: CancellationToken,
 }
@@ -237,7 +241,25 @@ impl Frontend for CoreFrontend {
         match v.get(0).and_then(Value::as_str) {
             Some("stop") => Some((true, msg)),
             Some("warn") => Some((false, msg)),
-            _ => None,
+            Some("ok") => None,
+            _ if self.cancel.is_cancelled() => None, // the cancel ends the round before any tool runs
+            // R712: fails closed: no readable answer is not permission to spend
+            _ => Some((true, "stopped: the spend limit could not be checked".into())),
+        }
+    }
+
+    async fn plan_mode(&self) -> bool {
+        // R674: only an adapter that said `plan` answers; anything but a clear "no" keeps plan mode on
+        self.plan && self.ask("plan", Map::new()).await != Value::Bool(false)
+    }
+
+    async fn steer(&self) -> Vec<String> {
+        if !self.steer {
+            return Vec::new();
+        }
+        match self.ask("steer", Map::new()).await {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(String::from).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -260,15 +282,37 @@ impl SessionLog for ForwardLog {
     }
 }
 
+/// R705: the longest line either side accepts (bytes here; `_MAX_LINE` in rustcore.py).
+const MAX_LINE: u64 = 256 * 1024 * 1024;
+
+/// The next line; `None` at the end of the input, an error for one that is too long or not UTF-8.
+fn read_line(input: &mut impl BufRead, max: u64) -> Option<Result<String, String>> {
+    let mut buf = Vec::new();
+    match std::io::Read::take(&mut *input, max + 1).read_until(b'\n', &mut buf) {
+        Ok(0) | Err(_) => return None,
+        Ok(_) => {}
+    }
+    if buf.len() as u64 > max && buf.last() != Some(&b'\n') {
+        return Some(Err(format!("a line over {max} bytes")));
+    }
+    Some(String::from_utf8(buf).map_err(|e| e.to_string()))
+}
+
 fn spawn_stdin() -> mpsc::UnboundedReceiver<Value> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() {
-                continue;
-            }
-            let v = serde_json::from_str(&line).unwrap_or_else(|e| json!({"op": "bad", "error": e.to_string()}));
+        let mut input = std::io::stdin().lock();
+        while let Some(line) = read_line(&mut input, MAX_LINE) {
+            // R705: an unreadable line may be an answer the turn waits on: it is reported, never skipped
+            let v = match line {
+                Ok(l) if l.trim().is_empty() => continue,
+                Ok(l) => match serde_json::from_str::<Value>(&l) {
+                    Ok(v) if v["op"].is_string() => v,
+                    Ok(_) => json!({"op": "bad", "error": "not an object with `op`"}), // R713
+                    Err(e) => json!({"op": "bad", "error": e.to_string()}),
+                },
+                Err(e) => json!({"op": "bad", "error": e}),
+            };
             if tx.send(v).is_err() {
                 break;
             }
@@ -290,6 +334,49 @@ fn route_chunk(pending: &Arc<Mutex<Pending>>, msg: Value) {
     }
 }
 
+/// The requests that may come while `fut` runs. Also whether the core must leave afterwards (R636, R705).
+async fn drive<T>(fut: impl std::future::Future<Output = T>, rx: &mut mpsc::UnboundedReceiver<Value>, pending: &Arc<Mutex<Pending>>,
+                  cancel: &CancellationToken) -> (T, bool) {
+    let mut closing = false;
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            t = &mut fut => return (t, closing),
+            m = rx.recv(), if !closing => match m {
+                Some(m) if m["op"] == "answer" => route_answer(pending, &m),
+                Some(m) if m["op"] == "provider_chunk" => route_chunk(pending, m),
+                Some(m) if m["op"] == "cancel" => cancel.cancel(),
+                Some(m) if m["op"] == "bad" => {
+                    emit(&json!({"ev": "error", "message": format!("unreadable request: {}", m["error"])}));
+                    cancel.cancel();
+                    closing = true;
+                }
+                Some(m) if m["op"] == "shutdown" => { cancel.cancel(); closing = true; }
+                Some(m) => emit(&json!({"ev": "error", "message": format!("busy: {}", m["op"])})),
+                None => { cancel.cancel(); closing = true; }
+            }
+        }
+    }
+}
+
+/// R706: fold the history the front end sent. Returns whether the core must leave.
+#[allow(clippy::too_many_arguments)]
+async fn compact(msg: &Value, provider: &dyn Provider, tools: &ToolBox, policy: &dyn ApprovalPolicy, cfg: &mut AgentConfig,
+                 log: &ForwardLog, pending: &Arc<Mutex<Pending>>, rx: &mut mpsc::UnboundedReceiver<Value>) -> bool {
+    let mut messages: Vec<Value> = msg["messages"].as_array().cloned().unwrap_or_default();
+    let system = std::mem::replace(&mut cfg.system, msg["system"].as_str().unwrap_or("").to_string());
+    cfg.compaction.context_limit = u(msg, "context_limit");
+    cfg.compaction.used = u(msg, "used");
+    let fe = CoreFrontend { steer: false, plan: false, pending: pending.clone(), cancel: CancellationToken::new() };
+    let agent = Agent { provider, tools, policy, frontend: &fe, log };
+    let (r, closing) = drive(agent.compact_request(cfg, &mut messages, u(msg, "keep_recent_tokens"), msg["require_summary"] == true),
+                             rx, pending, &fe.cancel).await;
+    cfg.system = system;
+    emit(&json!({"ev": "compacted", "messages": messages, "folded": r.folded, "summarized": r.summarized, "failure": r.failure,
+                 "used": cfg.compaction.used}));
+    closing
+}
+
 pub async fn serve(provider: &dyn Provider, tools: &ToolBox, policy: &dyn ApprovalPolicy, base: AgentConfig) -> u8 {
     serve_with(provider, tools, policy, base, None).await
 }
@@ -303,13 +390,19 @@ async fn serve_with(provider: &dyn Provider, tools: &ToolBox, policy: &dyn Appro
                     shared: Option<Arc<Mutex<Pending>>>) -> u8 {
     let mut rx = spawn_stdin();
     let names: Vec<String> = tools.specs().into_iter().map(|s| s.name).collect();
-    emit(&json!({"ev": "ready", "protocol": PROTOCOL, "model": base.model, "tools": names}));
+    emit(&json!({"ev": "ready", "protocol": PROTOCOL, "model": base.model, "tools": names, "features": ["plan", "compact"]}));
     let pending = shared.unwrap_or_default();
     let log = ForwardLog { id: String::new() };
     let mut cfg = base;
     while let Some(msg) = rx.recv().await {
         match msg["op"].as_str() {
             Some("turn") => {}
+            Some("compact") => {
+                if compact(&msg, provider, tools, policy, &mut cfg, &log, &pending, &mut rx).await {
+                    break;
+                }
+                continue;
+            }
             Some("shutdown") => break,
             Some("answer") => {
                 route_answer(&pending, &msg);
@@ -351,25 +444,9 @@ async fn serve_with(provider: &dyn Provider, tools: &ToolBox, policy: &dyn Appro
             cfg.compaction.used = c["used"].as_u64().unwrap_or(0);
             cfg.compaction.count = c["count"].as_u64().unwrap_or(0) as u32;
         }
-        let fe = CoreFrontend { pending: pending.clone(), cancel: CancellationToken::new() };
+        let fe = CoreFrontend { steer: msg["steer"].as_bool() == Some(true), plan: msg["plan"].as_bool() == Some(true), pending: pending.clone(), cancel: CancellationToken::new() };
         let agent = Agent { provider, tools, policy, frontend: &fe, log: &log };
-        let turn = {
-            let fut = agent.run_turn(&mut cfg, &mut messages);
-            tokio::pin!(fut);
-            loop {
-                tokio::select! {
-                    t = &mut fut => break t,
-                    m = rx.recv() => match m {
-                        Some(m) if m["op"] == "answer" => route_answer(&pending, &m),
-                        Some(m) if m["op"] == "provider_chunk" => route_chunk(&pending, m),
-                        Some(m) if m["op"] == "cancel" => fe.cancel.cancel(),
-                        Some(m) if m["op"] == "shutdown" => { fe.cancel.cancel(); }
-                        Some(m) => emit(&json!({"ev": "error", "message": format!("busy: {}", m["op"])})),
-                        None => fe.cancel.cancel(),
-                    }
-                }
-            }
-        };
+        let (turn, closing) = drive(agent.run_turn(&mut cfg, &mut messages), &mut rx, &pending, &fe.cancel).await;
         emit(&json!({"ev": "done", "messages": messages, "turn": {
             "input_tokens": turn.input_tokens, "output_tokens": turn.output_tokens, "last_output_tokens": turn.last_output_tokens,
             "secret_allowlist": cfg.secret_allowlist, "session_rules": policy.session_rules(), "secret_session_keep": cfg.secret_session_keep,
@@ -381,6 +458,9 @@ async fn serve_with(provider: &dyn Provider, tools: &ToolBox, policy: &dyn Appro
             "error": turn.error, "auto_approve": cfg.auto_approve,
             "compactions": cfg.compaction.count,
         }}));
+        if closing {
+            break;
+        }
     }
     aurora_tools::jobs::kill_all();
     0
@@ -396,6 +476,17 @@ mod tests {
         assert_eq!(approval_from(&json!(["n", "use ls"])), Approval::Deny("use ls".into()));
         assert_eq!(approval_from(&json!(["c", "try grep"])), Approval::Steer("try grep".into()));
         assert_eq!(approval_from(&json!(null)), Approval::Stop);
+    }
+
+    #[test]
+    fn a_line_is_read_whole_or_refused() {
+        // R705
+        let mut i = std::io::Cursor::new(b"abcd\n\xff\nabcdef\n".to_vec());
+        assert_eq!(read_line(&mut i, 4), Some(Ok("abcd\n".into())));
+        assert!(matches!(read_line(&mut i, 4), Some(Err(_))));
+        assert!(matches!(read_line(&mut i, 4), Some(Err(_))));
+        let mut end = std::io::Cursor::new(Vec::new());
+        assert_eq!(read_line(&mut end, 4), None);
     }
 
     #[test]
@@ -429,7 +520,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_question_leaves_no_waiting_slot() {
-        let fe = CoreFrontend { pending: Arc::new(Mutex::new(Pending::default())), cancel: CancellationToken::new() };
+        let fe = CoreFrontend { steer: false, plan: false, pending: Arc::new(Mutex::new(Pending::default())), cancel: CancellationToken::new() };
         fe.cancel.cancel();
         assert_eq!(fe.ask("continue", Map::new()).await, Value::Null);
         assert!(fe.pending.lock().unwrap().waiting.is_empty());

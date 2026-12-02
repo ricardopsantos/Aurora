@@ -79,8 +79,10 @@ def _out(cwd: str, *args: str) -> str:
 
 
 def staged_diff(cwd: str = ".") -> str:
-    """`git diff --staged` — empty string when nothing is staged."""
-    return _out(cwd, "diff", "--staged")
+    """`git diff --staged` — empty string when nothing is staged. R593: always a plain unified diff, whatever the
+    user's git config says: `color.ui=always` put escape codes in what the model read (and the secret scan saw),
+    and a `diff.external` tool replaced the diff with its own output."""
+    return _out(cwd, "diff", "--staged", "--no-color", "--no-ext-diff")
 
 
 def unstaged_summary(cwd: str = ".") -> str:
@@ -119,13 +121,47 @@ def draft_message(engine, diff: str, recent: str) -> str:
         shown_diff = diff[:_DRAFT_DIFF_CAP] + "\n… (truncated)"
     ask = _DRAFT_PROMPT.format(recent=recent.strip() or "(no history yet)",
                                diff=shown_diff)
+    check = getattr(engine, "budget_check", None)          # R712
+    if check and (over := check(quiet=True))[0] == "stop":
+        raise GitError(over[1])
     provider = engine._provider_for(engine.current, interactive=True)
+    model = engine.current.get("model", "")
+    add = getattr(engine, "add_spend", None)
     # R255: same side-completion shape as the approval gate's "explain" and
     # the compact summarizer, and it had the same two bugs — the draft's
     # reasoning streamed into the running turn's think row, and a thinking
     # model that answered in `reasoning_content` produced an empty draft
     # (here that reads as "no message could be drafted", which is wrong).
-    return side_completion(provider, engine.current.get("model", ""), ask)
+    return clean_message(side_completion(provider, model, ask,
+                                         spend=add and (lambda i, o, c: add(provider, model, i, o, c))))
+
+
+def with_summary(message: str, summary: str) -> str:
+    """R599: `message` with its first line replaced; the body is kept (Edit used to replace the whole message
+    with one typed line, so a drafted body was lost to fix a typo in the summary)."""
+    _, sep, rest = message.partition("\n")
+    return summary + (sep + rest if sep else "")
+
+
+def with_body(message: str, body: str) -> str:
+    """R599: the summary line, a blank line, then `body` (no body when it is empty)."""
+    summary = message.split("\n", 1)[0]
+    body = body.strip("\n")
+    return summary + ("\n\n" + body if body.strip() else "")
+
+
+def clean_message(text: str) -> str:
+    """R592: the model's draft without the wrapping small models add though the prompt says not to: a
+    Markdown fence around the whole message, or quotes around it. Left in, `Yes, commit` committed them."""
+    t = text.strip()
+    lines = t.split("\n")
+    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        t = "\n".join(lines[1:-1]).strip()
+    for q in ('"""', "'''", '"', "'", "`"):
+        if len(t) > 2 * len(q) and t.startswith(q) and t.endswith(q) and q not in t[len(q):-len(q)]:
+            t = t[len(q):-len(q)].strip()
+            break
+    return t
 
 
 def commit(message: str, cwd: str = ".") -> str:

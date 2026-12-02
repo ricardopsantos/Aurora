@@ -471,6 +471,7 @@ async fn a_model_that_keeps_repeating_is_stopped() {
     assert_eq!(msgs.iter().filter(|m| m["role"] == "tool").count(), 4);
 }
 
+// R564
 #[test]
 fn has_number_matches_whole_numbers_only() {
     assert!(has_number("local HTTP 429: slow down", "429"));
@@ -544,4 +545,56 @@ async fn tokens_per_second_counts_from_the_first_thought() {
     let t = run_turn(&Thinker, &tb, &AskEveryTime, &fe, &log, &mut cfg(false), &mut msgs, "q").await;
     assert_eq!(t.gen_tokens, 50);
     assert!(t.gen_secs >= 0.1, "{}", t.gen_secs);
+}
+
+#[tokio::test]
+async fn auto_compact_without_a_summary_removes_nothing_while_the_request_still_fits() {
+    // R654
+    for (used, clipped) in [(85, false), (94, false), (95, true), (120, true)] {
+        let p = Scripted::new(vec![Ok(TurnResult::default()), calls("done", vec![])]);
+        let fe = Fe::new(vec![]);
+        let log = MemoryLog::default();
+        let tb = tools();
+        let agent = Agent { provider: &p, tools: &tb, policy: &AskEveryTime, frontend: &fe, log: &log };
+        let mut c = cfg(false);
+        c.compaction.auto = true;
+        c.compaction.threshold_pct = 80.0;
+        c.compaction.keep_recent_tokens = 50;
+        c.compaction.context_limit = 1000;
+        c.compaction.used = used * 10;
+        let mut msgs: Vec<Value> = (0..6).map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": "x".repeat(400)})).collect();
+        let before = msgs.clone();
+        agent.send(&mut c, &mut msgs, "go").await;
+        assert_eq!(msgs.starts_with(&before), !clipped, "{used}%");
+        let notes = fe.notices().join(" | ");
+        assert!(notes.contains(if clipped { "were cut short" } else { "nothing was removed" }), "{used}%: {notes}");
+        assert!(!notes.contains("folded"), "{notes}");
+    }
+}
+
+// R664
+struct SlowSnapshot(CancellationToken);
+
+impl crate::agent::Checkpointer for SlowSnapshot {
+    fn before_mutation(&self, _: &str, _: &Args, _: &str) {
+        self.0.cancel(); // Esc while the snapshot is being taken
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_during_a_checkpoint_does_not_wait_and_runs_nothing() {
+    let p = Scripted::new(vec![calls("", vec![call("1", "write_file"), call("2", "write_file")])]);
+    let fe = Fe::new(vec![]);
+    let log = MemoryLog::default();
+    let mut c = cfg(true);
+    c.checkpoints = Some(std::sync::Arc::new(SlowSnapshot(fe.cancel.clone())));
+    let start = std::time::Instant::now();
+    let tb = tools();
+    let mut msgs = Vec::new();
+    let out = run_turn(&p, &tb, &AskEveryTime, &fe, &log, &mut c, &mut msgs, "go").await;
+    assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
+    assert!(out.cancelled);
+    let results: Vec<_> = msgs.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].clone()).collect();
+    assert_eq!(results, [json!("[skipped: interrupted]"), json!("[skipped: interrupted]")]);
 }

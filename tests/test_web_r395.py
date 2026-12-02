@@ -22,7 +22,7 @@ def test_move_refuses_an_id_that_is_not_a_session(app):
         assert code != 200 and "no such session" in d.get("error", ""), bad
     folders = call(app, "/api/sessions")[1]
     assert all(s.get("folder") is None for s in folders["sessions"])
-    from aurora.web import folders as store
+    from aurora import folders as store
     assert store.view()["folders"][0]["chats"] == []           # nothing junk was stored
 
 

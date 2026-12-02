@@ -76,13 +76,6 @@ def test_r415_b10_diff_is_refused_while_a_turn_runs(app):
     assert d["diff"] == "" and "turn is running" in d["note"]
 
 
-def test_r415_b9_regenerate_after_auto_clear_says_why(app):
-    app.s._cleared = True
-    app.e.messages[:] = [m for m in app.e.messages if m.get("role") == "system"]
-    ok, why = app.s.retry()
-    assert not ok and "context filled up" in why
-
-
 def test_r415_b7_live_chat_read_mid_turn_is_marked(app):
     assert app.s.send("hi there")[0]
     assert wait_for(lambda: "done" in types(app) and not app.s.busy)

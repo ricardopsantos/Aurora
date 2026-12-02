@@ -308,4 +308,4 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
 - **R506 — The Rust core sends the model Python's system prompt (R30, R460, R499) (owner, 2026-11-26).**
   Each `turn` request carries the system prompt Python composed (environment, skills, the web page's notes, …) and
   the core uses it for that turn, so the model sees the same prompt on both cores. Found by R505: the web page's
-  linked notes (R460) never reached the model on the Rust core. Test: `tests/test_web_r460.py` with `AURORA_CORE=rust`.
+  linked notes (R460; with the messages since R634) never reached the model on the Rust core. Test: `tests/test_web_r460.py` with `AURORA_CORE=rust`.

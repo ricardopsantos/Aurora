@@ -12,8 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-import httpx
-
+from ..lazyimport import Lazy
 from .base import (
     MalformedToolCall,
     Provider,
@@ -22,9 +21,41 @@ from .base import (
     TurnResult,
     cancellable_sse,
 )
-from .happy_eyeballs import HappyEyeballsTransport
+
+httpx = Lazy("httpx")      # R724
 
 _REMOTE_CONTEXT_LIMITS_PATH = Path(__file__).parent / "remote_context_limits.json"
+
+
+class _StreamError(Exception):
+    """R636: an `error` chunk inside a 200 stream."""
+
+
+class _Small:
+    """The little of an httpx response that a probe uses (R724)."""
+
+    def __init__(self, status: int, body: bytes):
+        self.status_code, self.content = status, body
+
+    def raise_for_status(self):
+        if not 200 <= self.status_code < 300:
+            raise OSError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return json.loads(self.content)
+
+
+class _SmallClient:
+    def get(self, url: str, headers: dict, timeout: float) -> _Small:
+        import http.client
+        u = urlparse(url)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+        try:
+            conn.request("GET", u.path or "/", headers={**headers, "Accept": "*/*", "Connection": "close"})
+            r = conn.getresponse()
+            return _Small(r.status, r.read())
+        finally:
+            conn.close()
 
 
 class _RateLimited(Exception):
@@ -494,9 +525,11 @@ def _system_message(system: str, cache: bool) -> dict:
     Anthropic-family models routed through OpenRouter cache ONLY at an
     explicit `cache_control` breakpoint. Marking the system prompt covers
     both — it's the one part of every request that is byte-identical across
-    a whole session (base preamble + AGENTS.md + the three indexes + every
-    [CORE] doc), and it is re-sent on every tool iteration, not just every
-    turn (R37 bills each one)."""
+    a whole session, and it is re-sent on every tool iteration, not just every
+    turn (R37 bills each one). Since R12 removed the context loader (AGENTS.md,
+    indexes, [CORE] docs) the built-in prompt is well under
+    `_CACHE_MIN_CHARS`, so the marker is sent only when something makes the
+    prompt that long."""
     if not cache or len(system) < _CACHE_MIN_CHARS:
         return {"role": "system", "content": system}
     return {"role": "system",
@@ -525,10 +558,10 @@ class OpenAICompatProvider(Provider):
         self._dead_until: dict[str, float] = {}
 
     @property
-    def _client(self) -> httpx.Client:
+    def _client(self) -> "httpx.Client":
         return self._client_for(self.base_url)
 
-    def _client_for(self, base_url: str) -> httpx.Client:
+    def _client_for(self, base_url: str) -> "httpx.Client":
         """One persistent connection pool per endpoint — a multi-tool turn
         makes many requests, and per-request TLS/TCP setup adds up (more so
         against OpenRouter/remote than localhost)."""
@@ -556,6 +589,7 @@ class OpenAICompatProvider(Provider):
         # failure on the winning family — httpcore retries only
         # ConnectError/ConnectTimeout, before the request is sent, so no
         # duplicate request and no duplicated streamed text.
+        from .happy_eyeballs import HappyEyeballsTransport
         new_client = httpx.Client(
             transport=HappyEyeballsTransport(
                 retries=2, verify=not _is_bare_ip(base_url)),
@@ -581,6 +615,14 @@ class OpenAICompatProvider(Provider):
         stays config-driven rather than magic port/route sniffing."""
         return self.config.get("type") == "ollama"
 
+    def _probe_client(self, base_url: str):
+        """R724: what probes `base_url`: without httpx when it is a plain-http IP address or localhost, no proxy is set
+        and httpx has no connection to it already."""
+        u = urlparse(base_url)
+        plain = (u.scheme == "http" and base_url not in self._http and (u.hostname == "localhost" or _is_bare_ip(base_url))
+                 and not any(k.lower().endswith("_proxy") and k.lower() != "no_proxy" for k in os.environ))
+        return _SmallClient() if plain else self._client_for(base_url)
+
     def _probe(self, url: str) -> bool:
         """Quick connectivity test for a local endpoint. Public URLs are
         assumed reachable and not probed; local endpoints are checked with a
@@ -603,8 +645,8 @@ class OpenAICompatProvider(Provider):
             # R95h: reuse this endpoint's pooled client. A bare `httpx.get`
             # built a fresh client — and so a fresh TCP+TLS handshake — for
             # every probe, which is most of what a probe costs.
-            self._client_for(url).get(f"{base}{path}", headers=h,
-                                      timeout=2).raise_for_status()
+            self._probe_client(url).get(f"{base}{path}", headers=h,
+                                        timeout=2).raise_for_status()
             return True
         except Exception:
             return False
@@ -687,9 +729,8 @@ class OpenAICompatProvider(Provider):
         if model != "local":
             return None
         try:
-            r = self._client.get(f"{self.base_url.removesuffix('/v1')}/props",
-                                 timeout=4,
-                                 headers=self._auth_headers())
+            r = self._probe_client(self.base_url).get(
+                f"{self.base_url.removesuffix('/v1')}/props", timeout=4, headers=self._auth_headers())
             n = r.json().get("default_generation_settings", {}).get("n_ctx")
             return int(n) if n else None
         except Exception:
@@ -707,9 +748,8 @@ class OpenAICompatProvider(Provider):
         if not _is_lan_host(self.base_url):
             return None
         try:
-            r = self._client.get(f"{self.base_url.removesuffix('/v1')}/props",
-                                 timeout=4,
-                                 headers=self._auth_headers())
+            r = self._probe_client(self.base_url).get(
+                f"{self.base_url.removesuffix('/v1')}/props", timeout=4, headers=self._auth_headers())
             path = r.json().get("model_path")
             return path.rsplit("/", 1)[-1] if path else None
         except Exception:
@@ -895,10 +935,15 @@ class OpenAICompatProvider(Provider):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue   # one garbled SSE line must not kill the stream
+                    if not isinstance(chunk, dict):
+                        continue
+                    err = chunk.get("error")
+                    if err:     # R636: OpenRouter reports a failure after the 200 as an `error` chunk
+                        raise _StreamError(str((err.get("message") if isinstance(err, dict) else err) or err)[:300])
                     usage = chunk.get("usage")
                     if usage:
-                        result.input_tokens = usage.get("prompt_tokens", 0)
-                        result.output_tokens = usage.get("completion_tokens", 0)
+                        result.input_tokens = usage.get("prompt_tokens") or 0
+                        result.output_tokens = usage.get("completion_tokens") or 0
                         # R91: how much of that prompt was a cache HIT. Not
                         # every backend reports it; 0 means "not reported",
                         # never "definitely no hit".
@@ -917,11 +962,11 @@ class OpenAICompatProvider(Provider):
                     ch = choices[0]
                     if ch.get("finish_reason"):
                         result.stop_reason = ch["finish_reason"]
-                    delta = ch.get("delta", {})
+                    delta = ch.get("delta") or {}
                     # thinking models (Qwen3.x) stream reasoning separately —
                     # route it to on_think (UI decides how to show it); it never
                     # enters the stored/copyable text
-                    rc = delta.get("reasoning_content")
+                    rc = delta.get("reasoning_content") or delta.get("reasoning")     # R636: OpenRouter's name
                     if rc:
                         # R133a: measured even with no on_think listener —
                         # the count is accounting, not display.
@@ -941,7 +986,7 @@ class OpenAICompatProvider(Provider):
                             slot["name"] += fn["name"]
                         if fn.get("arguments"):
                             slot["args"].append(fn["arguments"])
-            except (httpx.HTTPError, _RateLimited) as e:
+            except (httpx.HTTPError, _RateLimited, _StreamError) as e:
                 # mid-stream drop (read timeout on a slow long generation,
                 # server restart): the user already WATCHED the partial text
                 # stream — keep it in history instead of discarding the turn.
@@ -949,7 +994,8 @@ class OpenAICompatProvider(Provider):
                 # status line, always the first event — but the check stays
                 # generic rather than gated on exception type.
                 if result.text:
-                    note = (f"\n[stream interrupted: {e.__class__.__name__} — "
+                    kind = "ProviderError" if isinstance(e, _StreamError) else e.__class__.__name__
+                    note = (f"\n[stream interrupted: {kind} — "
                             f"partial answer kept]")
                     try:
                         on_text(note)
@@ -959,6 +1005,8 @@ class OpenAICompatProvider(Provider):
                     result.stop_reason = "interrupted"
                     pending.clear()   # half-received tool calls are unusable
                     return result
+                if isinstance(e, _StreamError):
+                    raise ProviderError(f"{self.name} stream error: {e}") from e
                 # R99: a rate limit gets its OWN retry schedule (backoff,
                 # not the connection-retry's flat delay) — distinct because
                 # the right wait time for "server briefly hiccuped" and "a

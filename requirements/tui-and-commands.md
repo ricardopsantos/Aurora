@@ -482,7 +482,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
   prompt; Ctrl+Enter / Ctrl+Space (`_CTRL_ENTER_KEY`, CSI-u and xterm forms mapped onto it) injects it into the running turn,
   delivered on the round's last tool result (`Engine.add_steer`/`take_steer`, `AgentCallbacks.steer`). Undelivered lines
   become the next prompt; a cancelled turn drops them. The old quick-ask is `/ask <text>`.
-- Covered by `tests/test_deepdive_20261022.py::test_r348_*` and `tests/test_tui.py::test_plain_enter_queues_*`.
+- Covered by `tests/test_deepdive_20261022.py::test_r348_*` (renamed from `test_r346_*` in R603's review) and `tests/test_tui.py::test_plain_enter_queues_*`.
 
 ## R349 — "stop" typed mid-turn cancels the turn (2026-10-24)
 - Rule: while a turn is running, a submitted line that is just `stop` or `/stop` (any case) sets the turn's cancel (and the
@@ -506,7 +506,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
 - **R353 — Aurora Lite: `aurora --web` is a small web chat (Tasks card `20261017-124302`).** A third Frontend beside the TUI and headless, in `aurora/web/` (standard library only; the engine never imports it). One engine, one session, one turn at a time (a second send is 409); workspace pinned by `--workspace` (default `~/claude_code`); the model is the `local` entry (whatever the local server has loaded), set without `switch_model` so the TUI's remembered model is untouched. Every `/api/*` call needs `Authorization: Bearer $AURORA_WEB_TOKEN`; with no token set the server refuses to start. Any message starting with `/` is refused (400). Approvals offer only yes, no and stop: no "always allow/deny", no explain, no steer; no answer within 10 minutes is a denial, and Stop ends a waiting approval. Saved allowlist/denylist still apply, the denylist wins. Events are kept in memory so a reconnect (`/api/stream?after=N`) replays what it missed. Binds `127.0.0.1` by default; exposed only behind a login proxy. Design language flavour 1 Desktop, layout page. Tests: `tests/test_web.py`.
 - **R354 — Aurora Lite shows the loaded model and how long it thought (Tasks card `20261029-155432`).** `GET /api/state` carries `loaded` (true when the local server has a model behind the `local` entry; the engine caches that fact up to 2 minutes, so it is a recent view, not a live probe), and the page polls it every 10 s: green `model: <name>` or red `no model loaded (wakes on send)`. Every event carries `t` (server seconds); the page counts `thinking… 12s` live and settles on `thought for 12s` when the first text or tool call follows, computed from event times so a reconnect replay still shows the true duration. Tests: `tests/test_web.py::test_r354_*`.
 - **R355 — Aurora Lite can render markdown replies (Tasks card `20261029-160619`).** A header checkbox "Markdown" (on by default, remembered in the browser) shows each reply as headings, bold/italic, inline and fenced code, lists, quotes, rules and tables instead of raw text; switching it re-renders the replies already on screen. The renderer builds DOM nodes with `textContent` only (no `innerHTML`), so nothing the model writes becomes HTML or script, and only `http(s)` links become links. Tests: `tests/test_web.py::test_r355_*` (page checks; the rendering itself was checked once in headless Chromium on a phone-width viewport with a script/`javascript:` sample).
-- **R356 — Aurora Lite has a collapsible command sidebar, a context meter and a visible session id (Tasks card `20261029-161837-aurora-lite-command-sidebar-context-mete`, 2026-10-29).** (1) `GET /api/state` carries `session_id`, and a `session` event (id) is the first event of the log and follows every clear; the header shows `session <first 6>` (full id in the tooltip, click copies it). (2) The header `ctx used / limit (pct%)` and a sidebar bar turn amber from 70% and red from 90%, with a hint to Clear or Compact. (3) A left sidebar (button "Sidebar" in the header; open on a desktop and closed on a phone until asked; remembered as `aurora_web_sidebar`) holds the meter, three command buttons and the recent sessions. (4) `POST /api/command {name}` runs only `clear` (the same as `/api/new`; the page asks first in a native dialog), `compact` (folds older messages into a summary, holding the turn slot) and `context` (a note with used / limit); anything else is a 400 `unknown command`, a busy turn is a 409, and typed `/...` is still refused by `/api/send`. (5) "Clear on open" (on by default, `aurora_web_clear_open`): a page that opens while idle runs Clear before it replays the log. (6) A turn that ends at 90% or more of the context wipes the engine's history (`AUTO_CLEAR_RATIO`) without clearing what the page shows, and a note says why. (7) `GET /api/sessions` lists the 15 most recent sessions (short id, when, first message, `current`), read-only. Tests: `tests/test_web.py::test_session_id_*`, `test_clear_announces_*`, `test_commands_are_an_allowlist`, `test_context_command_*`, `test_compact_*`, `test_commands_are_refused_while_a_turn_runs`, `test_a_turn_*_90_percent_*`, `test_sessions_list_*`, `test_page_has_the_sidebar_*`. The layout was checked in headless Chromium at 390 px and desktop width.
+- **R356 — Aurora Lite has a collapsible command sidebar, a context meter and a visible session id (Tasks card `20261029-161837-aurora-lite-command-sidebar-context-mete`, 2026-10-29).** (1) `GET /api/state` carries `session_id`, and a `session` event (id) is the first event of the log and follows every clear; the header shows `session <first 6>` (full id in the tooltip, click copies it). (2) The header `ctx used / limit (pct%)` and a sidebar bar turn amber from 70% and red from 90%, with a hint to Clear or Compact. (3) A left sidebar (button "Sidebar" in the header; open on a desktop and closed on a phone until asked; remembered as `aurora_web_sidebar`) holds the meter, three command buttons and the recent sessions. (4) `POST /api/command {name}` runs only `clear` (the same as `/api/new`; the page asks first in a native dialog), `compact` (folds older messages into a summary, holding the turn slot) and `context` (a note with used / limit); anything else is a 400 `unknown command`, a busy turn is a 409, and typed `/...` is still refused by `/api/send`. (5) "Clear on open" (on by default, `aurora_web_clear_open`): a page that opens while idle runs Clear before it replays the log. (6) *(Replaced by R645: nothing is wiped any more.)* A turn that ends at 90% or more of the context wipes the engine's history (`AUTO_CLEAR_RATIO`) without clearing what the page shows, and a note says why. (7) `GET /api/sessions` lists the 15 most recent sessions (short id, when, first message, `current`), read-only. Tests: `tests/test_web.py::test_session_id_*`, `test_clear_announces_*`, `test_commands_are_an_allowlist`, `test_context_command_*`, `test_compact_*`, `test_commands_are_refused_while_a_turn_runs`, `test_a_turn_*_90_percent_*`, `test_sessions_list_*`, `test_page_has_the_sidebar_*`. The layout was checked in headless Chromium at 390 px and desktop width.
 - **R357 — Aurora Lite starts in auto-approve mode (Tasks card `20261029-163210-aurora-lite-start-in-auto-approve-mode`).** Every `aurora --web` session begins with the engine's auto-approve ON: tool calls that would ask run without a prompt, exactly as `/auto-approve on` does in the TUI, so a saved denylist rule still refuses the call (deny always wins, R120). A header checkbox "Auto-approve" (amber when on) shows the state and switches it for the running server via `POST /api/auto {on: bool}` (token required, 400 for a non-bool); the state is `auto_approve` in `GET /api/state`. It is not remembered: a service restart turns it back on. With it OFF the R353 dialog (yes / no / stop only) applies again. This replaces R353's "approvals are asked" default only; the Authelia login and the bearer token are unchanged and are now the only gate in front of a shell. Tests: `tests/test_web.py::test_r357_*`.
 - **R358 — Aurora Lite has a "Load context" button (Tasks card `20261029-164651-aurora-lite-load-context-button`).** `GET /api/state` carries `context_file`: the absolute path of `context.md` in the workspace (the server's working directory), or `""` when there is none. The button beside Send fills the message box with `load <that path>` and focuses it; it never sends, so the user can edit or just press Send, and Aurora then reads the file with its normal tools. It is disabled while `context_file` is empty. Tests: `tests/test_web.py::test_r358_*`.
 - **R359 — Aurora Lite recent sessions can be opened to read (Tasks card `20261029-164801-aurora-lite-tap-a-recent-session-to-read`).** Each row in the sidebar's "Recent sessions" is a button (tap, Enter or Space) that opens a read-only viewer with that session's transcript (user, assistant and tool turns) rendered as markdown by the safe renderer (R355). `GET /api/sessions/<id>` returns `{id, markdown}` for an exact session id only (404 for a prefix, an unknown id or anything path-like, so a crafted id never reaches the filesystem; 401 without the token); the transcript is cut at 300,000 characters with the cut stated. Reading does not resume or change the live session. Tests: `tests/test_web.py::test_r359_*`.
@@ -535,7 +535,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
 - **R380 — The reply avatar in a plain browser tab is the site logo, and files can be dropped on the message bar (owner, 2026-10-29).** Inside `@media not (display-mode: standalone)` the `/v2` reply avatar (`.msg.reply::before`) uses the same embedded the owner's site logo as the sidebar (R379). Dropping files on the message bar (all three pages, `app.js`) appends each text file to the draft as `name:` + a fenced block (fence longer than any backtick run inside); a file with a NUL byte, or one that would take the draft past 150 KB, is refused with an error note and the rest still go in. The API stays text-only. Tests: `tests/test_web.py::test_r380_*`.
 - **R381 — The web chat takes attachments: documents as text, pictures for vision models (owner, 2026-10-29: "support main file formats on upload/attachment").** A paperclip, a file picker and drops on the message bar send each file raw to `POST /api/attach` (bearer token, `X-Filename`, ≤ 20 MB). Text comes back from PDF (pypdf), DOCX, PPTX, XLSX, ODT/ODS/ODP, RTF, HTML and any plain-text or code file (standard library, zip parts capped), at most 150,000 characters (the cut is said), and the page puts it into the draft as a fenced block; unreadable, empty, encrypted or binary files are refused with the reason. PNG/JPEG/GIF/WebP come back as a data URL, longest side shrunk to 1568 px (small ones untouched, EXIF rotation applied); they ride on `/api/send` as `images` (≤ 4), only when the model entry in the config has `vision: true` (else refused, 415/400). The engine keeps them on the in-memory user message (`images`), the OpenAI-compatible provider turns them into `image_url` parts in the outgoing copy only, the session log records a count, never the pixels, and compaction counts a flat 1500 tokens each. The original file on the user's machine is never touched. In a plain browser tab (`display-mode: browser`) the sidebar logo and the reply avatar are the owner's site logo, declared after the face rule so it wins (R379/R380). Tests: `tests/test_web.py::test_r381_*`.
 - **R382 — A model served with a vision projector needs no `vision: true` (owner, 2026-10-29: "the current model (local) cannot see pictures").** When the model entry has no `vision` flag, an attached picture is accepted if the server's `GET /props` says `modalities.vision` (llama-server started with `--mmproj`; the gateway only passes /props, its /v1/models drops the capability), falling back to a `multimodal` capability in `/models`; any probe error means no. The probe runs only on attach/send, never from the status poll (it could wake an idle-unloaded model), and is cached 10 s. Test: `tests/test_web.py::test_r382_*`.
-- **R383 — The chat page can delete chats and file them in folders, and it is now the default page (owner request, 2026-10-29: "an option to delete a chat and to create folders to drag and drop chats inside").** `/` and `/v2` serve the Chat page; the Paper page moved to `/paper`, `/v1` is unchanged. Each chat row has a delete button (a trash icon on hover or focus; always shown on a phone) that asks first, then **hides** the chat from the web list and search: the session log stays on disk, so the terminal version still has it (`POST /api/chat/delete {id}`; the open chat is refused with 400, the page starts a new chat first). "New Folder" in the sidebar adds a flat folder (no nesting, 60-char name, at most 100) typed in place (a form, so a phone keyboard's Enter submits it; tapping away keeps a typed name); a folder renames in place, folds and unfolds (the state is stored on the server and survives reloads) and deleting it asks first and hides it together with its chats. A chat is in at most one folder; folders list above the date groups and their chats appear only inside them. Dragging a chat row onto a folder files it there, dragging it onto any other part of the list takes it out (`POST /api/chat/move {chat, folder|""}`); drag and drop exists only with a mouse (`(hover:hover) and (pointer:fine)`), never on a touch device and never in search results. Folders and hidden chats live server-side in `$AURORA_HOME/web-chats.json` (`aurora/web/folders.py`; a missing or corrupt file reads as empty); the other calls are `/api/folder/create {name}`, `/rename {id, name}`, `/open {id, open}`, `/delete {id}`, and `GET /api/sessions` carries `folders` plus each chat's `folder`. Every call needs the bearer token. Tests: `test_r383_*`.
+- **R383 — The chat page can delete chats and file them in folders, and it is now the default page (owner request, 2026-10-29: "an option to delete a chat and to create folders to drag and drop chats inside").** `/` and `/v2` serve the Chat page; the Paper page moved to `/paper`, `/v1` is unchanged. Each chat row has a delete button (a trash icon on hover or focus; always shown on a phone) that asks first, then **hides** the chat from the web list and search: the session log stays on disk, so the terminal version still has it (`POST /api/chat/delete {id}`; the open chat is refused with 400, the page starts a new chat first). "New Folder" in the sidebar adds a flat folder (no nesting, 60-char name, at most 100) typed in place (a form, so a phone keyboard's Enter submits it; tapping away keeps a typed name); a folder renames in place, folds and unfolds (the state is stored on the server and survives reloads) and deleting it asks first and hides it together with its chats. A chat is in at most one folder; folders list above the date groups and their chats appear only inside them. Dragging a chat row onto a folder files it there, dragging it onto any other part of the list takes it out (`POST /api/chat/move {chat, folder|""}`); (the drag rules now: R637) drag and drop exists only with a mouse (`(hover:hover) and (pointer:fine)`), never on a touch device and never in search results. Folders and hidden chats live server-side in `$AURORA_HOME/web-chats.json` (`aurora/folders.py`; a missing or corrupt file reads as empty); the other calls are `/api/folder/create {name}`, `/rename {id, name}`, `/open {id, open}`, `/delete {id}`, and `GET /api/sessions` carries `folders` plus each chat's `folder`. Every call needs the bearer token. Tests: `test_r383_*`.
 - **R384 — After a turn ends, the model chip shows what is loaded now, not a cache up to 2 minutes old (Tasks card `20261031-122549`, owner, 2026-10-31).** A first message that wakes an idle-unloaded model finished with the chip still red `no model loaded (wakes on send)`: the engine's live-name cache held the pre-wake answer. At turn end the web session calls `Engine.refresh_live_state()` (blocking, local model only, off the render path) before emitting `done`, so `done` carries the fresh `live_model`. Tests: `tests/test_web.py::test_r384_*`.
 - **R385 — `/v2` is gone (the Chat page is `/`), and each sidebar chat shows how many messages were sent and can be renamed (owner, 2026-10-31).** (1) `GET /v2` and `/v2/` answer 404; `/` serves the Chat page, `/paper` and `/v1` are unchanged. (2) Every chat row in `GET /api/sessions` and `/api/search` carries `prompts`, the number of messages the user sent in that session (the bootstrap turn does not count; cached by the log's mtime), shown as a dim number before the age (`title` says "N messages sent") as a measure of the chat's size. (3) A chat can be renamed in place (pencil icon on hover or focus, always on a phone; Enter or tapping away keeps it, Esc cancels, an empty name restores the first message): `POST /api/chat/rename {id, name}` (60 chars, whitespace collapsed, bearer token, 400 for an unknown id). The name lives in `web-chats.json` (`titles`), so the session log is never touched and the terminal version keeps the first message; rows carry `renamed`. UI version 3.1. Tests: `tests/test_web.py::test_r385_*`, `test_r377_the_chat_page_is_the_default`.
 - **R386 — the Chat page always shows the context bar, token count and how many times the chat was compacted (owner, 2026-10-31).** The header carries a bar (amber from 70%, red from 90%), `used / limit · N%` in k/M tokens, and `⤵N` (title "Compacted N times this session") once N ≥ 1; tapping it is the same as before. `GET /api/state` `context` gains `compactions` (the engine's R159 count, auto-compactions included, restored on resume). The Menu's meter stays. Phone: the bar shrinks to 32px. Tests: `tests/test_web.py::test_r386_*`.
@@ -631,7 +631,8 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
 
   **Test:** `tests/test_web_r400.py` (server language allowlist), `tests/test_web_speech_ui.py` (Playwright, 1280 and 360).
 
-- **R401 — A note can be sent to Aurora as context with one message (owner, 2026-11-02).** In Notes, the **Send to chat**
+- **R401 — A note can be sent to Aurora as context with one message (owner, 2026-11-02).** (R634 changed this: there is no
+  Send to chat button and no limit of 5, `#` turns the note's switch on; `note_ids` stays for an older page.) In Notes, the **Send to chat**
   button (beside Copy) saves the open note, closes Notes and puts a 📝 chip with its title above the message box.
   Typing `#` in the message box opens a picker of matching notes (title or text, up to 8; arrows, Enter or Tab pick,
   Esc closes; on a phone, tap); the pick becomes a chip and the `#word` is removed. A chip can be removed with ×;
@@ -703,7 +704,7 @@ Part of the index in [`../REQUIREMENTS.md`](../REQUIREMENTS.md); numbers are sha
 
 - **R422 — Notes come in three types: Personal, Work, Skills (owner, 2026-11-03: "On the notes, i want 3 types of notes - Personal … Work … Skills"; "existing notes became personal. i can also change notes from one section to other. about the /name thing, no need").** The Notes list has house tabs Personal, Work and Skills. Each shows only its own notes, and the device remembers which tab was open. A new note takes the open tab's type. Notes from before R422 are Personal. In the open note, a selector moves it to another type: the typed text is saved first, and the list follows the note to its new tab. Moving changes neither `updated` nor the order. API: `GET /api/notes?type=`, `POST /api/notes/create {…, type}`, `POST /api/notes/type {id, type}`. Skills notes are plain notes, not `/name` commands. Tests: `tests/test_web_r422.py`, `tests/test_web_r422_ui.py` (1280 and 360 px).
 
-- **R423 — Edit the models list from the page; config.yaml's comments are kept (owner, 2026-11-03: "can we have a better way to add/delete/update them using the UI? The ui would read the yml file, and changing on the aurora web ui, would update the yml file"; on losing comments: "why will lose the comments? i dont want. think on way").** Menu > Models… lists the entries of `models:` in the config file Aurora was started with: model, provider, tools, vision, other settings, in use. Add model, Edit and Delete change that file. The new module `aurora/modelcfg.py` edits it as text, not with a YAML load and dump (a dump is what used to drop every comment). Only the lines of the entry being added or deleted are written, or, for a change, the lines of each key whose value changed; a changed one-line scalar keeps its inline comment. Every other line of the file stays byte for byte. After each edit the new text is parsed and must give exactly the asked-for list with every other top-level key unchanged; otherwise nothing is written and the page says to edit by hand (also for inline `models: [...]` lists or tabs). `/model add` and `/model remove` in the terminal use the same editor now. Edits name the entry by index plus its expected provider/model, so a file changed meanwhile is refused (409). The model in use cannot be deleted, and nothing is edited while a reply runs. If `config.local.yaml` has its own `models:`, the list is read-only and the page says why. API: `GET /api/models/config`, `POST /api/models/config/add|save|delete`. Tests: `tests/test_modelcfg_r423.py`, `tests/test_web_r423.py`, `tests/test_web_r423_ui.py` (1280 and 360 px).
+- **R423 — Edit the models list from the page; config.yaml's comments are kept (owner, 2026-11-03: "can we have a better way to add/delete/update them using the UI? The ui would read the yml file, and changing on the aurora web ui, would update the yml file"; on losing comments: "why will lose the comments? i dont want. think on way").** Menu > Models… lists the entries of `models:` in the config file Aurora was started with: model, provider, tools, vision, other settings, in use. Add model, Edit and Delete change that file. The new module `aurora/modelcfg.py` edits it as text, not with a YAML load and dump (a dump is what used to drop every comment). Only the lines of the entry being added or deleted are written, or, for a change, the lines of each key whose value changed; a changed one-line scalar keeps its inline comment. Every other line of the file stays byte for byte. After each edit the new text is parsed and must give exactly the asked-for list with every other top-level key unchanged; otherwise nothing is written and the page says to edit by hand (also for inline `models: [...]` lists or tabs). `/model add` and `/model remove` in the terminal use the same editor now. Edits name the entry by index plus its expected provider/model, so a file changed meanwhile is refused (409). The model in use cannot be deleted, and nothing is edited while a reply runs. If `config.local.yaml` has its own `models:`, the list is read-only and the page says why. API: `GET /api/models/config`, `POST /api/models/config/add|save|delete`. Tests: `tests/test_modelcfg_r423.py`, `tests/test_web_r423.py`. (The page's form, and its UI test `test_web_r423_ui.py`, went with R429, which made the list YAML only.)
 
 - **R424 — Every screen keeps the house spacing and one height per row (owner, 2026-11-03: "review the ui rules and if all is ok and same ui rules and margins on all the screens of the aurora web").** Checked with the DesignLanguage `tools/check.py` and a per-screen audit at 1280 and 390 px: chat, sidebar, menu, Notes (list and open note), Files, preview, Models (list and form), Download chat, and the confirm dialog. Vertical gaps between stacked elements are on the 0/8/16/32/64 scale: the sidebar's 1, 2 and 10 px and the composer's 4 px were fixed. Controls sharing a row have one height: the header and composer tags match the 36 px buttons (44 on touch), the paperclip is a round 36 px icon button like the others, and the note-type selector and New note are 36 px. Every dialog and panel uses one header bar (title 16 px from the left edge and vertically centred in a 36 px row, 44 on touch, buttons 36 px), and the Notes header now sits at the same height as Files and Models. Confirm and Download chat share one width. The Send button's fill is flavour 3's rule, not a gap. Files rows are list rows, taller than their action buttons on purpose. Test: `tests/test_web_r424_ui.py`.
 
@@ -842,7 +843,7 @@ The loaded-model name cache is keyed per provider. It used to be keyed by the cu
 - **R455 — The TUI says only what it checked (part 4 of card `20261123-183314-aurora-bash-mode-weaknesses-deep-dive`, #23–#28, #30–#33, 2026-11-23).** (a) A bare address in `100.64.0.0/10` (the shared range VPNs use) is a local host (`_is_lan_host`): it is probed before "ready" is shown and gets the short connect budget; before, Python's `is_private` is False for it, so a dead backend there showed "✔ ready". (b) The `/model` picker marks the current model with `(current)`, never a green ✔ that could sit next to "⚠ unreachable". (c) A connection failure mid-turn gives Ollama advice (`ollama serve`) for an Ollama provider, llama.cpp advice otherwise. (d) A turn whose model never answered (no text, thinking, tool call or usage) leaves no "thought for Ns" row. (e) Retry notices have one bullet and no blank line between them. (f) The TUI's `?` screen is its own short help (`ui.TUI_HELP`: Basics, Keys, Commands, one line each, no classic-REPL notes); the classic REPL keeps `HELP`. (g) The status bar's draft estimate reads `draft N tok`, only for a prompt (never for a `/command`, so `/` no longer shows `↑0`). (h) The `/` completion menu sits directly above the input box (`_AboveInputFloat`), never over its border or the status bar. (i) The hint row runs most useful first (`? Help · Esc … · / commands · ! bash · Ctrl+J newline · \n/\br newline`), so a narrow screen drops the least useful. (j) Esc on the model picker prints "cancelled — model unchanged" under the echoed `/model`. (#29 was R452.) Tests: `tests/test_r455_tui.py`, `tests/test_tui_smoke.py`.
 - **R456 — End-to-end smoke tests in a pseudo-terminal (part 5 C of card `20261123-183314-aurora-bash-mode-weaknesses-deep-dive`, 2026-11-23).** `tests/test_tui_smoke.py` starts the real `python -m aurora` in a pty (110×32) against a fake local model server (llama.cpp-style `/props` plus streamed OpenAI chat, tool calls included), emulates the screen with `pyte` and asserts on its text: start-up with the backend up ("✔ … ready", a reply) and down (no "ready", the picker, a turn that fails with no "thought for" row and no doubled bullet), one turn with a tool call, bash mode (real bash, `[exit 1]`), `/model` and Esc, Esc-Esc cancelling a streaming turn, the `?` help, and the `/` menu leaving the input box framed. `pyte` is in the `dev` extra; without it the file is skipped. Run before every release.
 - **R458 — The web page says which device a turn belongs to, and where a typed command lives (#22 and #13 of card `20261123-183314-aurora-bash-mode-weaknesses-deep-dive`, 2026-11-23).** (a) The one live chat is shared by every device. The `user` event carries the `client` id of the message being answered, and `/api/state` carries `busy_client`; queued messages keep theirs. A page that did not send that message shows "busy on another device…" (with a tooltip saying its own messages queue behind it) instead of "working…". (b) A typed `/command` is still never run on the web, but the refusal says where its web equivalent is (Clear, Compact, Context, Diff and Undo in the ⋯ menu; the model menu; Plan mode in Settings; New Chat, the chat list, search and download in the sidebar), or that it exists only in the terminal, naming what the web does have. The same applies to an edited and re-sent message. Whether more commands should run on the web is left open. Tests: `tests/test_web_r458.py`, `tests/test_web.py`, `tests/test_r453_commands.py`.
-- **R460 — A note opened by link is context in a chat (2026-11-24).** For someone who does not think to give Aurora background (names, email addresses, workplace, preferences) every time. (a) Notes › the link button copies `<page>/?note=<id>` (the id, so a rename does not break it). (b) Opening it loads that note into a chat at once, before any message (`POST /api/load-note {id, new_chat}`): into the open chat when it is empty, otherwise the page asks "New chat" or "Add to this chat" (Esc does neither). The page then drops `?note=` from the address, so a reload does not load it again. A bad or deleted note's link is said in the chat. (c) The note goes into the system prompt in one `<context-notes>` block (up to 20,000 characters a note) as it was when loaded; more links add more notes. It is kept in the session log (`context_note`), so a resumed chat has it again; a new chat does not. `/api/state` carries `chat_empty`. Nothing personal is in the code: the context lives in the user's notes. Tests: `tests/test_web_r460.py`.
+- **R460 — A note opened by link is context in a chat (2026-11-24).** For someone who does not think to give Aurora background (names, email addresses, workplace, preferences) every time. (a) Notes › the link button copies `<page>/?note=<id>` (the id, so a rename does not break it). (b) Opening it loads that note into a chat at once, before any message (`POST /api/load-note {id, new_chat}`): into the open chat when it is empty, otherwise the page asks "New chat" or "Add to this chat" (Esc does neither). The page then drops `?note=` from the address, so a reload does not load it again. A bad or deleted note's link is said in the chat. (c) R634: the link turns the note's switch on, so it goes with the next message, as it was when loaded (it used to go into the system prompt); one over 20,000 characters is refused; more links add more notes. It is kept in the session log (`context_note`), so a resumed chat has it again; a new chat does not. `/api/state` carries `chat_empty`. Nothing personal is in the code: the context lives in the user's notes. Tests: `tests/test_web_r460.py`.
 - **R461 — A chat has a link (2026-11-24).** The web page keeps the open chat in the address bar as `/?chat=<session id>` (updated whenever the chat changes: a tap in the chat list, New chat, a resume from another device), so the address can be bookmarked or sent to someone who also has access to the page. Opening such a link resumes that chat (`/api/resume`) instead of "New chat on open" or continuing the last chat; a chat that cannot be opened (unknown, or with no finished turn) is said in the chat, and while a turn runs the page says to open the link again later. It is not a share link: it needs the page's token. The read-only snapshot to send to anyone is still Share (R418). Tests: `tests/test_web_r461.py`.
 - **R462 — Memory and several notes in one link (2026-11-24).** (a) A bundled extension adds the `remember {fact}` tool: it appends `- <fact>` (one line, up to 300 characters, a repeat skipped) to the note titled "Memory", creating it (Personal) when there is none. No approval: it only adds a line to the user's own note, which the user reads, edits and deletes like any note. A link that loads the Memory note gives each new chat what earlier chats saved. (b) A page link can name several notes, `/?note=<id>,<id>,…` (at most 5): the page asks New chat / Add to this chat once, and loads them in order; only the first may start the new chat. A missing note is said and skipped. Tests: `tests/test_web_r462.py`.
 - **R463 — `remember` hardening (2026-11-24, review).** A fact over 300 characters is refused with its length, not cut; a fact that `secrets.scan` flags is refused; the save passes the note's `updated` as `base` and rereads and retries once on a conflict, so a simultaneous edit in Notes is never overwritten; with several notes titled Memory the oldest is always the one used. Tests: `tests/test_web_r463.py`.
@@ -895,3 +896,827 @@ right after `config.yaml`, with no message: no venv, no Rust core, no `aurora` l
 user. With no terminal at all (CI, a pipe with no tty), each `read` falls back to its default instead of failing.
 
 Tests: `tests/test_install_tty_r583.py`.
+
+## R585 - `aurora-rs -t` keeps the whole headless contract (owner, 2026-11-27)
+
+The Rust core's one-shot mode (R482) does what Python's `aurora -t` does in the three places it fell short:
+
+- **Context window (R2, R223).** A local server's real window is asked first, as Python's `live_context_limit`
+  does: llama.cpp's `/props` (`default_generation_settings.n_ctx`) only for the `model: local` sentinel, since a LAN
+  gateway may route other names to remote models; Ollama's `/api/show` by name
+  (`model_info["<general.architecture>.context_length"]`). A public endpoint, a server that does not say, or any
+  error falls back to the catalog, then `context_limit:`, then 128 000. The auto-compaction threshold uses it.
+- **Cost (R91, R337).** `--json`'s `cost_usd` is priced as Python prices it: every request's prompt tokens, cache
+  reads at the catalog's cache price (else a tenth of the input price), output tokens; rounded to 6 places; null
+  for an unpriced model.
+- **MCP (R311).** Python's MCP support is its bundled `mcp_extension.py`, which the Rust core already runs in the
+  aurora-ext/1 host (R495): a configured `mcp_servers:` entry gives the same `mcp_<server>_<tool>` tools and
+  results on both cores. Skills are the front ends' slash commands, so `-t` has none on either core.
+
+Tests: `tests/test_rust_headless_r91.py`, `tests/test_rust_headless_mcp_r311.py`, the `aurora-providers` crate
+tests (`live_context_limit`, `cost_for`).
+
+## R597–R601 - Five improvements to commands Aurora already has (owner, 2026-11-27)
+
+- **R597 — `/search` matches every word.** A record matches when it holds every word of the query, in any order
+  and place; a query in double quotes is the exact phrase. It was always the exact phrase, so `/search docker
+  timeout` missed "timeout talking to docker". The web page's search shares it.
+- **R598 — Named key shapes.** The secret scan names Anthropic keys (`sk-ant-…`), GitHub fine-grained tokens
+  (`github_pat_…`), Google API keys (`AIza…`) and JWTs, and catches them whole. They were caught only when the
+  entropy fallback happened to fire, labelled "High-entropy token" (a JWT as three of them). Both cores.
+- **R599 — `/commit` edits the summary and the body.** "Edit the summary line" replaces the first line and keeps
+  the body; "Edit the body" takes several lines, ended by a line holding only `.`. Edit used to replace the
+  whole message with one typed line. Every line of the message is shown indented.
+- **R600 — `/budget` in the terminal takes the web page's range.** Dollars from 0 to 10,000 (`$5` accepted); `nan`,
+  `inf` and negatives are refused with the usage line instead of quietly meaning "no limit".
+- **R601 — Bash mode's `git commit` hint sees through git's global options** (`git -C repo commit`,
+  `git -c k=v commit`, `git --no-pager commit`).
+
+Tests: `tests/test_improvements_r597_r601.py`, and the `aurora-core` crate tests for R598.
+
+## R602 - Prebuilt Rust cores (owner, 2026-11-27)
+
+Each version tag (`2.0.2`, ...) builds `aurora-rs` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`aarch64-apple-darwin` and `x86_64-apple-darwin` and attaches `aurora-rs-<target>.tar.gz` and its `.sha256` to the
+GitHub release (`.github/workflows/aurora-rs-binaries.yml`; it also runs by hand for an existing tag, and on no
+other push). `install.sh` with no Rust toolchain, or whose cargo build fails, downloads the core for this machine
+from the release named by this checkout's version, else the latest release, checks the SHA-256, and puts it at
+`target/release/aurora-rs`, where a build would go. A failed checksum or no release installs nothing, and Aurora
+runs its Python loop as before (since R700 the install stops with an error instead). This is phase 8 of `documents/migration/00-MASTER-PLAN.md`; phase 9, retiring the
+Python loop, has its conditions there.
+
+Tests: `tests/test_install_prebuilt_core_r602.py` (a local release server: this version first, the latest next,
+a bad checksum refused).
+
+## R603 - `aurora --help` names every flag (found in the 2026-11-28 documentation review)
+
+The manual (`aurora --man`, `--help`, `-h`) lists every flag `aurora/__main__.py` parses. It had left out `--web`
+with `--bind`, `--port` and `--workspace` (and their defaults, 127.0.0.1, 9592 and the current folder), and
+`--version` / `-V`, so the web page could be found only in the README. The NAME line names Ollama next to
+OpenRouter and llama.cpp.
+
+Tests: `tests/test_man_flags_r603.py` (every flag string the entry point parses appears in the manual, and the web
+defaults match the code).
+
+## R604 - With `-t`, a missing config exits 2 (found in the 2026-11-28 documentation review)
+
+R311 promises exit 2 for a usage or config error and 1 only for an incomplete task, and the manual and
+`FEATURES.md` say so. A missing config file broke it: `AURORA_CONFIG` naming nothing, or no `config.yaml` in the
+checkout or in `AURORA_HOME`, left through a plain `sys.exit("…")`, which is exit 1, so a script read a setup
+mistake as "the task did not finish". Both now go through the same `die()` as every other config error (message on
+stderr, exit 2); without `-t` the message and the exit are as before. `aurora-rs -t` already exited 2. The usage
+line printed for a config argument that is not a file points at `aurora --help` instead of listing a few flags.
+
+Tests: `tests/test_headless_no_config_r604.py` (`AURORA_CONFIG` at nothing with `-t` and `--task`, and a config
+argument that is not a file: exit 2, stdout empty).
+
+## R609 - The last reply can be copied (owner, 2026-11-29)
+
+The actions under the last reply (Regenerate, Edit, Save as note, Read aloud) had no way to put the reply on the
+clipboard. A **Copy** button now leads the row: it copies the reply's text as written (its markdown), says
+"Copied" for two seconds, and falls back to a hidden textarea and `execCommand('copy')` where the Clipboard API is
+refused (a plain-HTTP page). A failure says "Copy failed".
+
+Tests: `tests/test_web_r609_copy.py` (desktop and phone: the button is there after a reply, and the clipboard holds
+the reply's text).
+
+## R612 - HTML files preview rendered, in a locked frame (owner, 2026-11-29)
+
+In the Files dialog, an `.html`/`.htm` file opens rendered in an iframe sandboxed to `allow-popups` only (no
+scripts, no same origin, so it cannot read the page's token); **Source** switches to the code. Pictures the page
+names by a path inside the workspace are inlined as `data:` URLs in the preview and the download; a path outside
+the workspace stays as written, and the saved file is never changed.
+
+Tests: `tests/test_web_tools_and_notes.py` (`test_html_*`).
+
+## R613 - Notes show what they cost to load (owner, 2026-11-29)
+
+`/api/notes` gives each note a rough `tokens` count (title + text, ~4 characters a token, the core's estimate).
+Each row shows it ("… · 1.2k tok"), and the open tab shows the total for all its notes as a small badge, without
+wrapping.
+
+Tests: `tests/test_web_tools_and_notes.py` (`test_notes_listing_carries_a_token_estimate`, `test_notes_ui_shows_tokens_per_note_and_per_tab`).
+
+## R614 - The address bar names the open note (owner, 2026-11-29)
+
+Opening a note sets `/?notes=<id>` (replaceState, no new history entry); Back and closing Notes take it off. A page
+loaded with `?notes=<12-hex id>` opens Notes on that note's tab with the note open; an unknown id is dropped
+quietly. `?note=` (load skills into a chat) is a different link and works as before.
+
+Tests: `tests/test_web_tools_and_notes.py` (`test_address_bar_names_the_open_note`).
+
+## R615 - Model menu rows: a name that never wraps, details underneath (owner, 2026-11-29)
+
+Each row in the model menu shows the model's short name (the part after the last `/`) on one line, ellipsised if
+needed, with a quieter line under it: maker · provider, plus "no key" when it is not ready. The current model has a
+check mark in its own column and a highlighted row. `local` shows its provider and "whatever is loaded".
+
+Tests: `tests/test_web_tools_and_notes.py` (`test_model_menu_rows_have_a_name_line_and_a_detail_line`).
+
+## R616 - The save button says it covers the full chat (owner, 2026-11-29)
+
+The reply action that keeps the reply as a note and downloads the whole chat as HTML (R418, R426) is labelled
+**Save (full chat) as note**, so the label says the chat is part of what is saved. The tooltip and behaviour are
+unchanged.
+
+Tests: `tests/test_web_r426_ui.py` (finds and clicks the button by its new label).
+
+## R617 - A command the web page refuses is shown, for the user to run themselves (owner, 2026-11-30)
+
+When the web denylist refuses a command, the chat shows a card with the whole command, its directory, the rule and
+"Nothing was run", and a **Copy** button; there is no Run button, and the denylist is as strict as before. Characters
+that do not show are written out (`\u{202e}`), and Copy copies exactly the text shown. A likely secret is redacted and
+then there is no Copy. Over 8000 characters only the old line appears. The model is told it was policy, not a
+connection failure, not to retry or work around it, and to give the user the command.
+
+Tests: `tests/test_web_r617_blocked.py`.
+
+## R618 - Skills are switched on and off per chat (owner, 2026-11-30)
+
+The Chat page has a **Skills** button (R627: an icon in the message box; its list opens on a tap).
+Each note of the Skills tab has a switch with its name and rough token cost; R634 says what on and off do. The text is the
+note's when it was switched on. An empty note, one over 20,000 characters and one that does not fit in the context are
+refused. **On in new chats** (on the skill's page, R629) marks a skill every new chat starts with, if it fits; otherwise new chats start with all off. A resumed chat has the
+skills it had. The list shows the total cost.
+
+Tests: `tests/test_web_r618_r622.py`.
+
+## R619 - A message that will not fit is stopped before it is sent (owner, 2026-11-30)
+
+When the chat plus the message and its files pass 95% of the model's context, Send shows how much is used and needed,
+with **Compact**, **New chat** and **Send anyway**. Notes that go with the message count (R634). Queued messages and models with an unknown limit are not checked.
+
+Tests: `tests/test_web_r618_r622.py`.
+
+## R620 - Auto-compact is said in plain words on the page (owner, 2026-11-30)
+
+The page says how many older messages were summarised because the chat got too long; the terminal's line is unchanged.
+
+Tests: `tests/test_web_r618_r622.py`.
+
+## R621 - A waiting message can be edited or sent now (owner, 2026-11-30; send now: R719)
+
+Each queued message has **Edit** (refused when notes or files are attached) and **Stop this reply and send now**: the
+running reply stops, that message is next, and the others keep waiting. Both name the message by place and text, so a
+queue that moved on never changes the wrong one.
+
+Tests: `tests/test_web_r618_r622.py`.
+
+## R622 - Delete dialogs quote what they delete (owner, 2026-11-30)
+
+Deleting a chat, folder or note names it in the question, quoted and shortened to 60 characters, not as loose text.
+
+Tests: `tests/test_web_r618_r622.py`.
+
+## R623 - More commands on the page (owner, 2026-11-30)
+
+The commands popup gains **Rewind** (lists the checkpoints, shows the diff and asks; only a listed checkpoint, never any
+git ref; refused while a reply runs), **Copy chat** and **More…**: Status, Ask on the side (one call, no tools, not
+in the chat, works during a reply, one at a time), Export, Search, and
+switches for Auto-compact (30-95%), Fallback and Plan mode. Auto-compact and Fallback set here are the web page's own:
+they survive a restart and leave `config.yaml` and the terminal alone. Commands that loosen protection or add code
+(`/redact`, allowlist edits, `/extensions new`) stay terminal-only.
+
+Tests: `tests/test_web_r623_r624.py`.
+
+The More… dialog has two captioned cards (Chat, Behaviour) and fits a phone without sideways scroll; every page of it, and
+Rewind, has a `<` in the title bar that goes one step back (from the first page, to the short menu). The compact
+percentage is its own row, shown only when on. Rules and Cost were removed at the owner's request (R626 shows the cost).
+
+## R624 - Skill switches look like switches (owner, 2026-11-30)
+
+The switches of Skills and More… are drawn as sliding switches, with a visible keyboard focus.
+
+Tests: `tests/test_web_r623_r624.py`.
+
+## R625 - A page newer than its server says so (owner, 2026-11-30)
+
+The page comes from disk at once, the server only changes on a restart. An address the running server does not know is
+answered on the page with "Aurora was updated but not restarted yet", never a bare "not found".
+
+Tests: `tests/test_web_r623_r624.py`.
+
+## R626 - The cost in the top bar (owner, 2026-11-30)
+
+When the model is not local and its price is known, this chat's cost is a pill beside the status and the context; a tap
+opens the usage details. A local model (named `local`, or a provider whose every address is on the local network) shows none.
+
+Tests: `tests/test_web_r623_r624.py`.
+
+## R627 - Skills is an icon in the message box (owner, 2026-11-30)
+
+Skills sits beside the microphone, Commands and the paperclip as an icon, with a badge counting the skills that are on.
+A tap opens the list as a popup above it; it closes on a tap outside, Esc, or sending. It never opens by itself.
+With no skills the icon is hidden. The row fits 360 px, also while a reply runs.
+
+Tests: `tests/test_web_r618_r622.py`.
+
+## R628 - Every command in one window (owner, 2026-11-30; replaces the popup and the More… dialog of R390/R623)
+
+The Commands button opens one window of cards: Chat (Ask on the side, Copy chat, Export, Compact, Load context when there
+is one), Files (What changed, Undo last change, Rewind), Behaviour (Plan mode, Fallback, Auto-compact) and Status. Clear is
+gone (New Chat does it and keeps the chat), so are Context (in Status) and Search (in the sidebar). `<`, Esc and the phone's
+Back go one page back, and the row that was opened has the focus; arrows move between rows. A page opens at once and shows
+its own errors. Ask keeps the question and the answer when left, shows the answer as it arrives, formatted, with Stop and
+Copy, and Enter sends. Undo and Rewind show a coloured diff and the number of files, have a red button, say when a reply is
+running, and Cancel returns. Copy chat leaves out tool calls and the text of notes and files.
+
+Tests: `tests/test_web_r623_r624.py`.
+
+## R629 - A skill can be read before it is switched on (owner, 2026-11-30)
+
+Each skill in the list has an arrow that opens its text, its size, switches for this chat and for new chats, and Open in
+Notes; `<` returns to the list. The total of the list adds up the sizes shown.
+
+Tests: `tests/test_web_r623_r624.py`.
+
+## R630 - Every note has a summary (owner, 2026-11-30)
+
+Between the title and the text, every note (Personal, Work, Skills) has an optional summary of one line and at most 160
+characters (cut on the server too; a counter shows while typing). It is saved with the note, searched, and shown instead of
+the first words in the notes list, the # picker, the skills list and a skill's page. It is for the reader and is not sent
+to the model. A save that names no summary (the `remember` tool, an older page) keeps the one there.
+
+Tests: `tests/test_web_r630_r631.py`.
+
+## R631 - A better Markdown editor in Notes (owner, 2026-11-30)
+
+Edit has a toolbar (undo, redo, heading, bold, italic, strikethrough, bullet, numbered and check lists, quote, link, code,
+code block, table; it scrolls sideways on a phone and keeps the keyboard open), Ctrl/Cmd+B, I and K, and side by side with
+a live preview on screens of 1100 px or more (remembered). A button pressed again takes its format off. Enter continues
+quotes, Tab moves several selected lines, `*`, `_`, `~` and backtick wrap a selection, a web address pasted over a selection
+makes a link, Edit and View keep the same place, and every change can be undone.
+
+Tests: `tests/test_web_r630_r631.py`.
+
+## R632 - Personal and Work notes are switched on for a chat too (owner, 2026-11-30)
+
+Beside the Skills icon, a Notes icon lists the Personal and Work notes that have text, exactly as Skills does: a switch, the
+name, the summary, the tokens, a count badge, and `>` to read the note first. R634 says what on and off do; only
+skills can be on in new chats. A note deleted while on is still listed there, marked deleted.
+The row still fits 360 px.
+
+Tests: `tests/test_web_r632.py`.
+
+## R633 - A new note left empty is deleted (owner, 2026-11-30)
+
+A note made with New note and left with no title, summary or text is deleted on leaving it: another note, New note again,
+Back, closing Notes, or Esc. After a reload the page still knows the note and deletes it when left. A note written to on another device meanwhile is kept.
+
+Tests: `tests/test_web_r633.py`.
+
+## R634 - A switch sends a note or skill to the chat once (owner, 2026-11-30)
+
+Replaces how R401, R460, R618 and R632 gave notes to the model; nothing of a note goes into the system prompt.
+
+1. **On** puts the note in front of the next message, once. After that it is part of the chat.
+2. The page shows which: a chip above the message box and **Goes with next message** on the row, or **In this chat** with the
+   switch locked. The badge has a dashed ring while a note waits to go.
+3. **Off**, or the chip's x, cancels a note that waits. One already in the chat cannot be taken out.
+4. `#`, a `?note=` link and "on in new chats" turn on the same switch. Notes has no "Send to chat as context".
+5. Whether the chat has a note is read from its history: one lost to a compact, the automatic clear or a rewind goes with the
+   next message again; a failed message neither loses nor repeats it.
+6. A switch also works while a reply runs: the note goes with the next message that starts, also a waiting one.
+7. Notes that do not fit stop the send. A waiting message is sent without them, and the chat says so.
+8. Detaching a note while editing its message switches it off.
+9. A note's title or text cannot end its block early. Chat titles, brief exports and share links show its title only; a full
+   export has its text.
+
+Tests: `tests/test_web_r634.py` (both cores), `tests/test_web_r460.py`, `tests/test_web_r618_r622.py`, `tests/test_web_r632.py`.
+
+## R635 - A turn runs on the provider that was picked (owner, 2026-11-30)
+
+Two providers can have a model with the same id (`local` on two machines). The Rust core was started with the id only and
+used the first one in the config: a question to one machine went to another and woke it. The core now gets the provider too, and never
+falls back to another provider's model of that name. The last model used is also remembered with its provider.
+
+Tests: `tests/test_rust_provider_r635.py`.
+
+## R636 - Deep-dive fixes, both loops (owner, 2026-11-30)
+
+- **Turns:** an error in the Rust core after the turn started is reported; it never runs the turn a second time in Python (only `CoreUnavailable` falls back). On stdin EOF or `shutdown` during a turn the core cancels, sends `done` and exits, with no busy loop. An `error` chunk inside a 200 stream is an error, not an empty reply; a `reasoning` field is read like `reasoning_content`.
+- **Files:** Rust writes keep a symlink, the inode and the mode (new files follow the umask); `edit_file` anchors match CRLF files on both loops; a tail read is linear; a non-UTF-8 environment variable does not panic. The sandbox check removes the mount points it made.
+- **Web:** a handler error is a 500 with JSON, a too deeply nested body a 400, a lone surrogate never breaks an answer. A hand-edited store with nulls or wrong types is read. Attachments: xlsx cells keep their column and sheets their names, rtf escapes are decoded, a failed upload leaves no partial file. Brief exports and shares leave out attached file blocks. The approval card shows nested arguments as text; a message cannot be sent twice by a double press.
+- Tests: `tests/test_rust_audit_r636.py`, `r636` in `crates/aurora-tools`, `an_error_chunk_*` in `crates/aurora-providers`, `test_approval_shows_nested_arguments`.
+
+## R637 - Moving chats to folders in the sidebar (owner, 2026-11-30)
+
+Replaces the drag rules of R383.
+
+- **Drag (mouse only, never in search results):** the chat follows the pointer as a small card, its row fades and every folder is outlined; only a place where a drop changes something is highlighted. A closed folder opens after 650 ms under a held chat. The list scrolls near its edges. A bar at the bottom of the list has **New folder** (makes one, files the chat, its name is typed at once) and, for a filed chat, **Take out**; dropping on the plain list takes it out too. A list refresh waits until the drag ends. A chat dropped on the message box types nothing; Esc cancels.
+- **Without a mouse:** every chat row has **Move to folder** (a menu: the folders, the current one ticked, Take out of the folder, New folder…), with arrow keys, Enter and Esc, 44 px rows on touch. It is under ⋯ on touch.
+- **After a move** the row flashes where it went and a line above Settings says where, with **Undo** (7 s).
+- An open folder without chats says so.
+- Tests: `tests/test_web_r637.py`.
+
+## R638 - Settings look (owner, 2026-11-30)
+
+Same place and same settings as R431. Each group is a card; a row has the name, one line on what it does (the former tooltips, now readable on touch) and the control at the right: a switch (`role=switch`, the whole row is the target; amber when Auto-approve is on), a compact select or a button. Voice (Language, Read replies aloud) is its own group. The Temperature slider shows under its row only when on. Rows are at least 56 px; light, dark, forced colours and 360 px work. Tests: `tests/test_web_r638_ui.py`, the R431 and R424 tests.
+
+## R639 - Injected lines reach the model on the Rust core (2026-11-30)
+
+A line injected mid-turn (R348) is delivered with the round's last tool result on both loops. The core asks for it (`steer`) only when the turn said the adapter answers it. Lines no result carried stay queued and become the next prompt (R348); they are never dropped at the end of a turn that was not cancelled. Replaces R348's "not delivered" notice. Tests: `tests/test_inject_r639.py`.
+
+## R640 - Injecting works from macOS (2026-11-30)
+
+Ctrl+G does what Ctrl+Enter and Ctrl+Space do (R348, R351): macOS may take Ctrl+Space and most terminals send a plain Enter for Ctrl+Enter. The note under a queued line names Ctrl+G, and clicking its underlined part injects that line only. After the line has left the queue a click says so and injects nothing. Tests: `tests/test_inject_r639.py`.
+
+## R641 - Clear is in the Commands window (owner, 2026-11-30; replaces R628's "Clear is gone")
+
+The Chat group has Clear beside Compact. It asks first, then starts a fresh chat as New Chat does; the old one stays in the list. It is disabled while a reply runs.
+
+Tests: `tests/test_web_r641_r642.py`.
+
+## R642 - Status is shown on the Commands window (owner, 2026-11-30; replaces R628's Status page)
+
+The values (model, provider, local model, context, compactions, cost, activity, sandbox, version) are a card at the bottom of the window, read when it opens. There is no Status page to go to.
+
+Tests: `tests/test_web_r641_r642.py`.
+
+## R643 - The Commands window has a Context section (owner, 2026-11-30)
+
+A section named Context holds everything about the context: a meter (percent used, tokens of the limit, times compacted; amber from 70%, red from 90%), Compact, Clear, Load context (when there is one), Auto-compact and Compact at. None of these are in another section. Replaces R641's place for Clear.
+
+Tests: `tests/test_web_r641_r642.py`.
+
+## R644 - The status is a compact foot, not a list (owner, 2026-11-30; replaces R642's card)
+
+Under the sections: the model answering with a state dot, one line with the provider and whether it is ready, asleep or replying, and short marks for the sandbox (amber when off), this chat's cost when known, and the version. No heading and no label-value rows.
+
+Tests: `tests/test_web_r641_r642.py`.
+
+## R645 - A full context is compacted or said, never wiped (owner, 2026-11-30; replaces R356(6))
+
+A web turn that ends with the context 90% full or more: with Auto-compact on, older messages are folded into a summary and the recent ones kept; with it off, nothing is removed and a note says so. A note also says when nothing could be folded. R118's auto-compact at the chosen percentage is unchanged.
+
+Tests: `tests/test_web.py` (`test_r645_*`).
+
+## R646 - No summary, no change (owner, 2026-11-30)
+
+When the model cannot be reached or returns an empty summary, the web's Compact and R645 leave the history as it was and say why. Auto-compact is covered by R654.
+
+Tests: `tests/test_web_r645_r652.py`.
+
+## R647 - Stop cancels a Compact (owner, 2026-11-30)
+
+Stop during a compaction leaves the history unchanged and says so. It does not carry over to the next one.
+
+Tests: `tests/test_web_r645_r652.py`.
+
+## R648 - Compact asks first (owner, 2026-11-30)
+
+Every Compact button on the web opens a dialog saying the remembered conversation becomes a summary, the screen keeps the chat and it cannot be undone. In the Commands window, Cancel returns to the window.
+
+Tests: `tests/test_web_r645_r652.py`.
+
+## R649 - The open Commands window stays true (owner, 2026-11-30)
+
+While open and visible it re-reads the status every 2 seconds and repaints the meter, the Compact and Clear rows and the foot in place. A mark on the bar shows the Auto-compact percentage, with a line "Compacts at N%" or "Auto-compact is off". Compact is disabled on an empty chat. A disabled row says why.
+
+Tests: `tests/test_web_r645_r652.py`.
+
+## R650 - Clear is called Clear (owner, 2026-11-30)
+
+The Commands window's Clear asks "Clear this chat?" with a Clear button, keeps the window on Cancel, and does not use a bin icon, since nothing is deleted.
+
+Tests: `tests/test_web_r645_r652.py`, `tests/test_web_r641_r642.py`.
+
+## R651 - The header meter opens the Context section (owner, 2026-11-30)
+
+A tap on the header's context pill opens the Commands window at the Context section. Tokens, prices and budgets are behind "Usage and cost" there (the cost tag still opens them directly).
+
+Tests: `tests/test_web_r645_r652.py`.
+
+## R652 - The meter says what fills the context (owner, 2026-11-30)
+
+Under the bar, local estimates of the instructions, attached notes and files, and the conversation (tool calls and results included), plus what is left of the used total as "Tools and other". Empty parts are not listed.
+
+Tests: `tests/test_web_r645_r652.py`.
+
+## R653 - Commands window rows line up (owner, 2026-11-30)
+
+In a section whose buttons have icons, the switch and select rows start at the same text edge. "Usage and cost" has an icon.
+
+Tests: `tests/test_web_r645_r652.py`.
+
+## R654 - Auto-compact without a summary cuts only when it must (owner, 2026-11-30; narrows R118's fallback)
+
+On both cores: when the model gives no summary and the context is below 95% full, auto-compact removes nothing and says so. From 95% the older messages are cut short, so the next request fits, and the notice says "cut short", never summarised.
+
+Tests: `tests/test_compact_r654.py`, `crates/aurora-core/src/agent/tests.rs`.
+
+## R655 - The Files list belongs to the picked tab (2026-11-30)
+
+A list that arrives after a newer one was asked for is dropped, so Input's late answer cannot replace Outputs.
+
+Tests: `tests/test_web_r655_r656.py`.
+
+## R656 - The status stays at the bottom of the Commands window (owner, 2026-11-30)
+
+The status foot is pinned: visible at any scroll position, under a quarter of the window's height down to 320x568 (a long model name is cut with an ellipsis), and a focused row scrolls clear of it.
+
+Tests: `tests/test_web_r655_r656.py`.
+
+## R657 - Second deep review (owner, 2026-11-30)
+
+- **Secrets:** no pattern in the Rust scanner uses lookaround, so none runs on the backtracking engine. Its step limit
+  ended the scan of a large text early and the rest went to the model unmasked.
+- **Rewind:** the shadow repository's git ignores inherited `GIT_*` variables (except `GIT_CONFIG*`), global hooks and
+  line-ending conversion, and takes paths literally. An inherited `GIT_INDEX_FILE` made a checkpoint stage every file
+  in the user's own repository; a global `core.hooksPath` could switch rewind off silently.
+- **Rules:** in `allowlist.yaml` and `denylist.yaml` a bucket that is not a list, or a rule that is not text, is an
+  unreadable file: a denylist then blocks, an allowlist asks. A rule that cannot be saved is reported.
+- **Menus:** a question discards answers queued before it opened; a double Enter on one menu answered the next one.
+- **Rust config:** YAML merge keys (`<<: *anchor`) are expanded; `runtime.timeout` is capped at one day.
+- **Patches:** a diff line ends at a newline only (form feed, U+2028 and U+0085 are text).
+- **`--json`:** a result goes with the oldest open call of that name, so parallel reads are not listed twice.
+- **Rust `grep`:** a cancel ends the search at once.
+- **Robustness:** a lone surrogate no longer loses a session record or ends the extension host; an extension tool that
+  calls `sys.exit()` is a tool error; removing a key honours the keyring deadline.
+- **Web:** the Attach button has its tooltip and accessible name; the Commands switches look like the Settings ones;
+  the note counter passes AA contrast.
+
+Tests: `tests/test_audit_r657.py`, `secrets.rs`, `config.rs`.
+
+## R658 - Third deep review: MCP, engine, agent, terminal (owner, 2026-11-30)
+
+- **MCP:** an odd reply (not an object, bad content) is handled, not a crash; a server's own request is answered; a
+  server that stops reading times out and one that closes its output is restarted; stopping a server stops what it
+  started; one bad config entry leaves the other servers working. Esc ends a running call on the Python core.
+- **Config:** a bad number or list in `runtime` is reported and replaced by the default; startup goes on.
+- **Fallback:** the next model is used with its own settings; models with one id on two providers are different; an
+  entry naming an unknown provider is skipped, and a current model with one says how to fix it.
+- **Budget:** side questions count toward the daily limit.
+- **Resume:** what `/clear` or `/reset` dropped stays dropped (both cores). Only a record marked `forget` counts:
+  the web's New Chat leaves the old chat whole, and logs written before this are resumed as before.
+- **Agent:** a provider error during the malformed-call retry ends the turn cleanly; a rule that cannot be saved still
+  counts for the call.
+- **Terminal:** `/try` does not run beside a turn; Ctrl+C in the classic prompt stops the command, not Aurora; `/compact`
+  stops on Esc; `cd` with a redirect or `&` goes to bash; a failed startup leaves a working input line; a number prompt
+  refuses non-decimal digits; a skill file with capitals in its name runs.
+
+Esc during an MCP call on the Rust core: R660.
+
+Tests: `tests/test_audit_r658.py`.
+
+## R659 - What changed survives bytes that are not UTF-8 (owner bug, 2026-11-30)
+
+A changed file that is not UTF-8 (Latin-1 text, binary-like data) or has such a name no longer ends `/diff`, the web's What changed, Undo or Rewind with `UnicodeDecodeError`. Such bytes show as U+FFFD; files and names are restored byte for byte. The Rust core already did this.
+
+Tests: `tests/test_rewind_r659.py`.
+
+## R660 - Esc stops an extension call on the Rust core (card 20261130-170022)
+
+On the Rust core, cancelling a turn during a call to an extension tool (MCP included) now ends it. The host is told which
+call to stop (`cancel` in aurora-ext/1): an MCP call sends `notifications/cancelled`, and its server and the host live
+on. A call that cannot stop ends after 2 s by killing the host. The next extension call starts a new host (before, the
+turn waited for the call to finish, and a stopped host stayed stopped).
+
+Tests: `tests/test_rust_ext_cancel_r660.py`.
+
+## R661 - The config editor hides secrets however they are written (card 20261130-170022)
+
+The web's config editor showed these unmasked: a value holding `#`, a value over several lines, a quoted key, an
+`Authorization`, `x-api-key` or `Cookie` header, `NAME_TOKEN=x`, `--token x` and `Bearer x` inside commands and
+arguments, a URL password with no user name. All show «hidden» and are put back on save.
+
+Tests: `tests/test_configedit_r661.py`.
+
+## R662 - A private IPv4 address inside an IPv6 one is private (card 20261130-170022)
+
+web_fetch asks first, and never connects unasked, for IPv4-mapped, IPv4-compatible, 6to4 and NAT64 addresses that
+carry a private IPv4 address, and for the local NAT64 prefix `64:ff9b:1::/48` (both cores).
+
+Tests: `tests/test_url_r662.py`, `crates/aurora-tools/src/url.rs`.
+
+## R663 - /context and the manual (card 20261130-170022)
+
+An auto-compact in the middle of a turn no longer hides the rest of that turn in `/context` (tools, tokens, cost); tool
+and model names cannot style the tree; the manual's `/cost`, `/autocompact`, `/compact` and `/resume` text matches what
+Aurora does.
+
+Tests: `tests/test_context_r663.py`.
+
+## R664 - Secret file names without case; Esc during a checkpoint (card 20261130-170022)
+
+- The web page's path guard compares secret file and folder names, and Aurora's own folder, without case (a macOS disk
+  opens `.SSH` as `.ssh`), including what a web `grep` leaves out (both cores).
+- Esc while a checkpoint is being taken ends the turn: the call does not run (both loops). On the Rust core the cancel
+  no longer waits for the snapshot.
+
+Tests: `tests/test_guard_r664.py`, `crates/aurora-core/src/agent/tests.rs`, `crates/aurora-tools/src/guard.rs`.
+
+## R665 - A retried prompt stays gone (card 20261130-170022)
+
+- After Retry or Edit on the web page, resuming that chat (both cores), downloading it and sharing it show the new
+  prompt and answer only; the replaced ones are not brought back. A link made before the retry keeps its snapshot.
+
+Tests: `tests/test_web_r665_r668.py`, `crates/aurora-storage/src/session.rs`.
+
+## R666 - The note editor keeps what was typed (card 20261130-170022)
+
+- Opening a note shows the one asked for last, and saves first what was typed while it loaded.
+- A save asked for while one is running is done before the caller goes on.
+- Deleting waits for a running save, so the note is not made again.
+
+Tests: `tests/test_web_r665_r668.py`.
+
+## R667 - Long chats on the web page (card 20261130-170022)
+
+- A page that comes back after the events following its last one were trimmed redraws the chat instead of joining
+  later text to earlier text.
+- A page whose chat start was trimmed says so, and that downloading the chat shows all of it.
+
+Tests: `tests/test_web_r665_r668.py`.
+
+## R668 - Share dialog (card 20261130-170022)
+
+- "Done" (keeps the link) is the main, focused button; "Stop sharing" revokes it. The text says the link shows the
+  chat as it is now and until which day.
+
+Tests: `tests/test_web_r665_r668.py`.
+
+## R669 - Web: small faults of the chat page (card 20261130-215707)
+
+- Dragged text dropped on the message box is inserted by the browser; only dropped files are attached.
+- Sending an edited message with new attachments is refused with the reason (an edit keeps its own attachments).
+- The `restart` marker of the event stream carries `last`, the newest id of this server run: the page treats events up
+  to it as a replay, and later ones as live.
+- A send refused for the token (401) or a lock-out (429) says why and keeps the message, waiting ones included.
+- In the session viewer the chat opened last wins; two quick taps open one model menu and ask for one microphone.
+- A late file preview adds nothing to the file shown now.
+- Text typed in the config editor while a save is running stays in the editor.
+
+Tests: `tests/test_web_r669.py`.
+
+## R670 - Web: unread request bodies (card 20261130-215707)
+
+- A POST refused before its body is read (wrong token, unknown path) closes the connection: the body is never answered
+  as a second request.
+- A POST with `Transfer-Encoding` (chunked) is refused with 411 and runs nothing; it used to run with an empty body.
+
+Tests: `tests/test_web_r670.py`.
+
+## R671 - Web: an attachment cannot end its own block (card 20261130-215707)
+
+- A note's or file's title and text cannot close the `[Note: …]` / `[File: …]` block early: `]` and line breaks
+  are replaced in the title, and `[End of note]` / `[End of file]` in the text become `(End of …)`. A share link used to publish
+  the rest of such a file or note.
+
+Tests: `tests/test_web_r671_r672.py`.
+
+## R672 - Web: text taken from office files (card 20261130-215707)
+
+- Slides: one line per paragraph (words split into several runs stay whole).
+- OpenDocument: tabs, line breaks and runs of spaces are kept.
+- Rich text: font, colour and style tables and other hidden groups are left out; `\{`, `\}` and `\\` are the characters.
+
+Tests: `tests/test_web_r671_r672.py`.
+
+## R673 - Web: session id without a clipboard (card 20261130-215707)
+
+- When the browser refuses or has no clipboard, clicking the session id shows the whole id instead of doing nothing.
+
+Tests: `tests/test_web_r673.py`.
+
+## R674 - Plan mode and pictures on the Rust loop (card 20261130-224842)
+
+- Turns in plan mode and turns with pictures run on the Rust loop; neither is a reason to use the Python loop any more.
+- Plan mode is asked before every call that needs approval, so switching it on during a turn holds from the next
+  call. No allow rule and no auto-approve gets past it. A cancelled turn runs nothing after the question.
+- An `aurora-rs` that cannot hold plan mode (older than this requirement) is not used.
+
+Tests: `tests/test_rust_plan_images_r674.py`.
+
+## R675 - Web: search, keyboard and offline faults (card 20261130-230754)
+
+- Searching chats never changes the title of the open chat.
+- The model menu takes the focus when it opens; arrows, Home and End move in it; Esc or Tab closes it and returns to the model name.
+- Closing Commands that was opened from the context meter returns the focus to the meter.
+- A message waiting for the connection is scrolled into view. On a phone the connection status has its own line, so it is not cut and the model name keeps its room.
+
+Tests: `tests/test_web_r675_r677.py`.
+
+## R676 - Web: phone layout (card 20261130-230754)
+
+- A table too wide for the screen scrolls sideways; its words are not broken.
+- On a phone the note toolbar is one row down to 320 px (replaces the wrapping of R437), and a long note title wraps; a title is still one line of text.
+- On a phone lower than 640 px the whole sidebar scrolls, so the chats are not squeezed out.
+- A chat row opened on a touch screen keeps the whole line for its name; the actions go under it.
+- While a chat is being renamed the name box has the whole row.
+- At 320 px the note's type name is shown whole.
+
+Tests: `tests/test_web_r675_r677.py`.
+
+## R677 - Web: plain words and quieter status (card 20261130-230754)
+
+- The approval box asks a question ("Run this command?"), shows a command without a label, and says "Denied automatically in m:ss".
+- A sleeping model is not coloured as an error.
+- A search result shows the chat's name and, under it, the matching text without Markdown marks, starting at a whole word; the message count stays beside the name.
+- On a phone the Commands window has tighter rows and a lower status foot, still pinned (R656); its tags are on one line.
+- The Files tabs read "Attached" and "Created"; a note in the list no longer shows its token count (the tab still does).
+- A checklist box is named by its text for screen readers.
+
+Tests: `tests/test_web_r675_r677.py`.
+
+## R678 - Web: the end of the chat and errors are seen (card 20261130-230754)
+
+- A chat opens scrolled to the end, with the whole last reply and its actions in view.
+- An error that the chat cannot show (a window or panel covers it, or it is scrolled away) is also shown in a box above everything, for 8 seconds or until it is tapped.
+- A long or technical model error is one sentence (with the HTTP status when there is one); the raw text is folded under "Details".
+
+Tests: `tests/test_web_r678_r681.py`.
+
+## R679 - Web: the keyboard keeps its place and Back stays in the app (card 20261130-230754)
+
+- Closing the delete, rename, share, export or new folder box returns the focus to the control, or the chat list, it came from.
+- Settings, Notes and Files take the focus when opened (no field, R437) and give it back when closed.
+- On a phone the Back button closes the chat drawer or the panel (an open note goes back to the list first) instead of leaving the app; closing one by hand leaves no spare Back step.
+
+Tests: `tests/test_web_r678_r681.py`.
+
+## R680 - Web: short and narrow screens (card 20261130-230754)
+
+- On any screen lower than 640 px the whole sidebar scrolls (extends R676 beyond phones).
+- The note toolbar follows the editor's width: every button stays on screen when the editor is narrow, e.g. a phone held sideways.
+- On the `/v1` page at 320 px the message box has its own line, the header is one row that scrolls sideways, and words in tables are not broken.
+
+Tests: `tests/test_web_r678_r681.py`.
+
+## R681 - Web: clearer buttons, states and sizes (card 20261130-230754)
+
+- A confirmation button that deletes, discards or reverts is red.
+- The title of a shared or downloaded chat is at most two lines.
+- While the line above the message box says what Aurora is doing, the header does not repeat it.
+- On a touch screen the message box, the note summary, the jump button, the chat row buttons and checklist boxes are at least 44 px.
+- The context size is written one way ("5.5k of 128k tokens"); "Refresh OpenRouter prices" shows only when an OpenRouter model was used.
+
+Tests: `tests/test_web_r678_r681.py`.
+
+## R682 - Web: the chat list (card 20261201-003734)
+
+- A chat row shows how long ago the chat was used (every row read "just now": two functions had one name).
+- A list or search that cannot be loaded says so, with "Try again"; rows already shown stay.
+- Deleting the open chat, or a folder that holds it, opens it again when the delete fails.
+- A folder opens or closes at once, before the server answers.
+- The Move to folder menu answers Home and End. A server error is shown as such, not as "offline".
+- Resume from the chat viewer closes the sidebar on a phone only.
+
+Tests: `tests/test_web_r682_r687.py`.
+
+## R683 - Web: writing a message and reading the reply (card 20261201-003734)
+
+- Send waits for files that are still being attached; if one fails, nothing is sent without it.
+- A message that waited for the connection and is then refused goes back to the message box.
+- Editing a waiting message keeps the cursor; if that message starts or is removed meanwhile, the edit is shown, not lost silently.
+- An approval is answered once; its countdown for a new question uses this device's clock.
+- Thinking text is redrawn once per frame, a replayed chat is laid out once at its end, and a stalled stream connection is closed.
+- The 10 second status check reads the notes list at most once a minute while nothing changes.
+- A failed read says "offline". Enter saves a budget and the access token.
+- Attached file and picture chips open from the keyboard and their remove buttons are named.
+- The microphone says that it is listening, says when no speech was heard or the recording could not be sent, and lets go of the microphone when recording is not supported.
+- Search highlights words of the chat only, not of its buttons; the reply footer writes token counts like the rest of the page.
+
+Tests: `tests/test_web_r682_r687.py`.
+
+## R684 - Web: notes (card 20261201-003734)
+
+- An autosave updates the saved note's row; the list is read again later, or when the search or order may have changed it.
+- An older list answer never replaces a newer one, a list is not redrawn under a drag, and the focused row keeps the focus.
+- Copy works in View mode, and says when it could not copy.
+- Words are counted once per frame while typing.
+
+Tests: `tests/test_web_r682_r687.py`.
+
+## R685 - Web: files, previews, sharing and offline (card 20261201-003734)
+
+- A Files tab says "Loading…" or offers "Try again", and never shows the other tab's files.
+- Thumbnails are fetched when they are looked at, and picture memory is freed.
+- A picture under a reply opens from the keyboard.
+- `.aac` plays; `.wma`, `.aiff`, `.mkv` and `.avi` say there is no preview; a preview that cannot be fetched says "offline".
+- The offline copy of the page includes its script, and is used when a proxy answers 502, 503 or 504, or after 8 seconds without an answer.
+- The side question checks its progress one request at a time; sharing shows the server's error; read aloud works when browser storage is blocked.
+
+Tests: `tests/test_web_r682_r687.py`.
+
+## R686 - Web: colours, themes and names (card 20261201-003734)
+
+- In the dark theme, red and orange filled buttons have dark text; filled buttons react to the pointer.
+- Empty note fields have readable placeholder text; the offline tag uses the theme's red.
+- The browser's bar follows the theme chosen in Settings.
+- On a phone, a pressed Copy button shows "Copied".
+- Every dialog has a name; the `#` note list tells a screen reader which note is highlighted.
+- The configuration editor redraws its line numbers only when their count changes.
+
+Tests: `tests/test_web_r682_r687.py`.
+
+## R687 - Web server: replies, uploads and previews (card 20261201-003734)
+
+- Pages, scripts and JSON are sent compressed to a browser that accepts gzip; an unchanged page or manifest gets a 304.
+- An upload cut short is refused, not saved.
+- A missing or null text field is empty, never the word "None"; a note save with a non-text title or text is refused.
+- Folder names are one line.
+- A document preview says when it was cut; UTF-16 text files can be previewed.
+- A player that drops a file request leaves no error trace.
+- A shared or downloaded chat keeps a list's first number, links with brackets and `\|` inside table cells.
+- A model's "can see pictures" answer stays until it is asked again.
+- Refusing a typed command points to Commands.
+
+Tests: `tests/test_web_r682_r687.py`.
+
+## R688 - Web: the end of a turn (card 20261201-053654)
+
+- `done` is announced before another message can take the freed turn, so a page never goes idle while the next reply runs.
+- A retried or queued message after a reset or a resume still tells the model where to save files for the user.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R689 - Web: a resumed chat (card 20261201-053654)
+
+- Messages show the names of their notes and files, not their text; a step with no words shows nothing.
+- The last exchange can be copied, edited and asked again, and its files are shown.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R690 - Web: replaced prompts (card 20261201-053654)
+
+- Copy chat, the chat viewer and the prompt count leave out a prompt replaced by Regenerate or Edit, and what answered it.
+- Copy chat on an empty chat says there is nothing to copy.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R691 - Web: leaving a chat or an edit (card 20261201-053654)
+
+- Cancel or Send of an edit brings back what the message box held before; an edit never replaces the saved draft.
+- A new or resumed chat ends an edit; a message from another device ends it too and keeps the text.
+- After the server restarts, the page drops the old reply, timers and approval question, and shows idle.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R692 - Web: opened while the server is away (card 20261201-053654)
+
+- The opening steps (continue the last chat, open a chat or note link) run when the server first answers.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R693 - Web: long replies, windows and uploads (card 20261201-053654)
+
+- A streaming reply with a long code block is scanned once per frame.
+- The Usage window is not reopened by an answer that arrives after it was closed.
+- A file or recording over the size limit is named and not uploaded.
+- A configuration save whose window was closed or switched does not fail; a preview that cannot be fetched says "Offline".
+- The Commands window checks the status one request at a time.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R694 - Web: documents and shared pages (card 20261201-053654)
+
+- A bare link in a shared or downloaded chat keeps a bracket that belongs to it; a title keeps underscores inside words.
+- A `.docx` tab-stop setting adds no tab; a PDF that needs no password to open is read; a text preview drops the byte order mark.
+- A model edit whose `expect` is not an object is refused, not a server error.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R695 - Web: offline copies of searches (card 20261201-053654)
+
+- The service worker keeps the 10 most recently run notes searches, not every one ever typed.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R696 - Web: page layout (card 20261201-053654)
+
+- On a phone or tablet the note title stays large and the configuration line numbers match the text; the export choices and "Show diff" are 44 px targets.
+- Desktop page (`/v1`): folding Commands hides all its buttons; reduced motion stops the pulse.
+- Paper page: a wide table scrolls and keeps its words whole.
+
+Tests: `tests/test_web_r688_r696.py`.
+
+## R697. Terminal UI: menus, drafts and typed text (card 20261130-215707)
+
+- A click on a thinking row works after old lines were dropped, and a held scroll position keeps its place.
+- `clear` drops the selection and shows the end of the chat; the view never goes past the text.
+- The copy button does nothing while another menu is open, so a waiting approval keeps its menu.
+- A draft held by a confirm never lands in a question's answer and is not lost.
+- A cancel picked after the work ended does not cancel the next line.
+- A `!` line sent while a turn runs is a shell line, never a message for the model.
+- Enter answers a question in multiline mode.
+- `\n` and `\br` are kept as typed in shell commands, answers and secrets.
+- `/nano` keeps CRLF line endings.
+
+Tests: `tests/test_tui_r697.py`.
+
+## R699. Terminal UI: what is shown before a yes (card 20261130-215707)
+
+- A bootstrap prompt is shown whole, with invisible characters made visible, before it is trusted, saved or replaced.
+- The approval of a tool with no diff shows every argument.
+- In the classic REPL a `!` line keeps `\n` and `\br` as typed; a typed menu key keeps the option's case.
+
+Tests: `tests/test_ui_r699.py`.
+
+## R719 - The reply a message interrupted goes on after it (owner, 2026-12-01; extends R621)
+
+On the web page, sending a waiting message now stops the running reply, answers that message, then goes on with the
+interrupted one, before the others waiting. With nothing done yet it is sent again as it was; after tool calls it
+continues from them. Stop still stops everything. A reply that had already ended is not asked again.
+
+Tests: `tests/test_rust_web_push_r719.py`.

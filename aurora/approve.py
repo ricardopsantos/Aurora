@@ -21,8 +21,6 @@ rule ever match is a config mistake, not a case worth defining new
 precedence rules for; deny winning is the conservative choice either way).
 """
 
-import difflib
-import fnmatch
 import functools
 import os
 import re
@@ -31,8 +29,7 @@ from pathlib import Path
 
 import yaml
 
-from . import rewind
-from .paths import aurora_home, file_lock, write_text_atomic
+from .paths import aurora_home, write_text_atomic
 
 
 @functools.lru_cache(maxsize=512)
@@ -336,11 +333,20 @@ def _load(path: Path, prepopulate: bool) -> dict:
         return {k: [] for k in _TOOLS} if prepopulate else {}
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
         raise ApproveLoadError(f"{path}: {e}") from e
     if not isinstance(data, dict):
         raise ApproveLoadError(
             f"{path}: expected a mapping, got {type(data).__name__}")
+    # R657: a bucket that is not a list, or a rule that is not text (YAML reads
+    # a bare `yes` or `123` as another type), matched nothing or crashed the
+    # match: a deny rule written that way was silently off.
+    data = {k: v for k, v in data.items() if v is not None}
+    for k, v in data.items():
+        if not isinstance(v, list):
+            raise ApproveLoadError(f"{path}: {k}: expected a list of rules")
+        if not all(isinstance(r, str) for r in v):
+            raise ApproveLoadError(f"{path}: {k}: every rule must be text (quote it)")
     if prepopulate:
         for k in _TOOLS:
             data.setdefault(k, [])
@@ -394,50 +400,6 @@ def _norm_path(path: str) -> str:
     return os.path.normpath(os.path.expanduser(path)) if path else path
 
 
-# R209: the characters that make a rule a GLOB rather than a literal path.
-_GLOB_CHARS = "*?["
-
-
-def _resolved_sig(path: str) -> str:
-    """The signature with symlinks followed. Non-strict, so a file that does
-    not exist yet — `write_file` creating one — still resolves through its
-    real parent instead of raising."""
-    try:
-        return str(Path(path).expanduser().resolve())
-    except OSError:
-        return _norm_path(path)
-
-
-def _resolved_rule(rule: str) -> str:
-    """R209: a rule with its LITERAL prefix resolved and its glob tail left
-    alone — `~/proj/*` becomes `/real/path/to/proj/*`.
-
-    This is what makes the symlink half checkable. R195 closed `..` purely
-    lexically and recorded the symlink case as open, because you cannot
-    `resolve()` a pattern. But you can resolve the part of it that is a real
-    path: split at the first glob character, back up to the last whole path
-    segment (so `/a/b*` resolves `/a`, never `/a/b`), resolve that, and
-    re-attach the rest verbatim.
-
-    Resolving BOTH sides is what keeps this from over-prompting. Matching a
-    resolved signature against an unresolved rule would break the ordinary
-    case on macOS, where `/tmp` is itself a symlink to `/private/tmp`: every
-    rule under it would stop matching and re-prompt forever."""
-    r = _norm_path(rule)
-    hits = [r.find(c) for c in _GLOB_CHARS if c in r]
-    if not hits:
-        head, tail = r, ""
-    else:
-        cut = r.rfind(os.sep, 0, min(hits))
-        if cut == -1:
-            return r                      # glob in the first segment
-        head, tail = r[:cut], r[cut:]
-    try:
-        return str(Path(head).resolve()) + tail
-    except OSError:
-        return r
-
-
 # R100: wait_until is a repeated shell command, same shape as run_command,
 # so it gets the same command-prefix matching — but its OWN allowlist
 # bucket. An "always allow" made for one must never silently cover the
@@ -460,109 +422,9 @@ def _url_origin_rule(url: str) -> str:
     return f"{u.scheme}://{u.netloc}/*" if u.scheme and u.netloc else ""
 
 
-def _signature(tool: str, args: dict) -> str:
-    """The value matched against the allowlist: command prefix or file path."""
-    if tool in _COMMAND_TOOLS:
-        return args.get("command", "")
-    if tool in _URL_TOOLS:
-        return str(args.get("url", "")).strip()
-    return _norm_path(args.get("path", ""))
-
-
-def _matches(tool: str, args: dict, data: dict, strict: bool = False) -> bool:
-    """Shared by is_allowed/is_denied — same pattern rules, different file.
-    A rule from an allowlist means "always approve"; the identical rule
-    shape in a denylist means "always refuse" — the matching logic itself
-    doesn't know or care which.
-
-    `strict` (R141, extended by R149) is the one place the two directions
-    must NOT agree. For the allowlist it disables prefix generalization on a
-    compound command (so a stored `ls` can never approve `ls && rm -rf ~`)
-    and on a dangerous one (so a stored `rm -rf` can never approve
-    `rm -rf /`). Applying either restriction to the DENYlist would weaken it
-    — a denied `rm` must still be denied when chained — so `is_denied` leaves
-    it off. Both directions stay fail-closed; they just fail toward different
-    answers."""
-    sig = _signature(tool, args)
-    if tool in _COMMAND_TOOLS:
-        # These may only ever match a rule EXACTLY. The user explicitly
-        # approved that whole command, which is still a real thing to want,
-        # but nothing about it generalizes to a prefix: for a pipeline the
-        # tail can be swapped (R141), and for a destructive command the
-        # two-token rule holds the harmless half and leaves the TARGET free
-        # to vary (R149).
-        exact_only = strict and (_is_compound(sig)
-                                 or _is_dangerous(_norm_command(sig)))
-        # token-boundary prefix match, on NORMALIZED tokens (quotes stripped,
-        # ~ expanded) so path-spelling variants of the same command match: an
-        # allowlisted "git status" approves "git status --short" but never
-        # "gitk". Legacy single-token rules ("rm") only match the bare command
-        # EXACTLY — "rm" must not auto-approve "rm -rf /".
-        sig_toks = _norm_command(sig)
-        for p in data.get(tool, []):
-            if not p:
-                continue
-            rule = _norm_command(p)
-            if not rule:
-                continue
-            if sig_toks == rule:
-                return True
-            if exact_only:
-                continue
-            # R450 (S7): only a two-token rule is a prefix rule. A longer one is a whole command stored
-            # as approved (`zip -r a.zip src`); with anything appended (`-TT '<cmd>'`) it is a different command.
-            if len(rule) == 2 and sig_toks[:2] == rule:
-                return True
-            # A single-token rule prefix-matches regardless of args — but for
-            # the ALLOWlist only when the command is known-safe (see
-            # SAFE_COMMANDS): "rm" must never auto-approve "rm -rf /".
-            #
-            # R149b: on the DENYlist that restriction was backwards. A lone
-            # `dd` there matched only the bare word `dd`, so writing the
-            # obvious rule to hard-block the disk destroyer blocked nothing
-            # real — the exact-match guard exists to stop a vague rule
-            # ALLOWING too much, and denying too much is the safe direction.
-            # A single-token deny rule now covers any args.
-            if (len(rule) == 1 and sig_toks[:1] == rule
-                    and (not strict or rule[0] in SAFE_COMMANDS)):
-                return True
-        return False
-    if tool in _URL_TOOLS:                                    # R283
-        # an origin rule `scheme://netloc/*` — compared on the ORIGIN, since
-        # fnmatch's `*` would otherwise let `https://a.com/*` match
-        # `https://a.com.evil.net/…`
-        origin = _url_origin_rule(sig)
-        return bool(origin) and any(g == origin for g in data.get(tool, []))
-    # rules are normalized on both sides, so a rule stored before R95g (raw
-    # `~/x.py`) still matches a normalized signature.
-    #
-    # R209: the ALLOWlist additionally requires the RESOLVED pair to match,
-    # which is what closes R195's symlink residual — a link inside an approved
-    # directory pointing outside it satisfies the lexical test (the path really
-    # is under the rule) and fails the resolved one. The DENYlist keeps
-    # matching on either, because there "matches more" is the safe direction
-    # and R120's "deny always wins" must not be narrowed by a symlink either.
-    rules = [g for g in data.get(tool, []) if g]
-    if not strict:
-        return any(fnmatch.fnmatch(sig, _norm_path(g))
-                   or fnmatch.fnmatch(_resolved_sig(sig), _resolved_rule(g))
-                   for g in rules)
-    res_sig = _resolved_sig(sig)
-    return any(fnmatch.fnmatch(sig, _norm_path(g))
-               and fnmatch.fnmatch(res_sig, _resolved_rule(g))
-               for g in rules)
-
-
 # R334: "allow for this session" — rules kept in memory only, built by the same
 # `_rule_for` (so every R149/R319 safety rule applies) and gone on exit.
 _SESSION_RULES: dict[str, list[str]] = {}
-
-
-def add_session_rule(tool: str, args: dict) -> str:
-    rule = _rule_for(tool, args)
-    if rule and rule not in _SESSION_RULES.setdefault(tool, []):
-        _SESSION_RULES[tool].append(rule)
-    return rule
 
 
 def session_rules() -> dict[str, list[str]]:
@@ -591,59 +453,6 @@ def rule_scope(tool: str, args: dict) -> tuple[str, str]:
     if rule == "*":
         return rule, "every call of this tool"
     return rule, "this path"
-
-
-def is_allowed(tool: str, args: dict, data: dict | None = None) -> bool:
-    # R299: wait_until runs a SECOND shell command, `then`, that no rule ever
-    # saw — the signature is `command` only — so one "always allow" on a
-    # polling command (8 such rules live) auto-ran ANY follow-up. A call
-    # carrying `then` is never auto-approved; it always prompts.
-    if tool == "wait_until" and str(args.get("then") or "").strip():
-        return False
-    # R303: rules ignore `cwd`, so an exact `rm -rf ./build` or a `git reset`
-    # prefix followed the model into ANY directory. A command aimed outside
-    # the working directory always prompts (the prompt now shows `in:`).
-    if tool in _COMMAND_TOOLS and _foreign_cwd(args.get("cwd")):
-        return False
-    return (_matches(tool, args, data if data is not None else load(),
-                     strict=True)
-            or (bool(_SESSION_RULES)
-                and _matches(tool, args, _SESSION_RULES, strict=True)))
-
-
-def _foreign_cwd(cwd) -> bool:
-    if not cwd or not str(cwd).strip():
-        return False
-    try:
-        here = Path.cwd().resolve()
-        there = Path(os.path.expanduser(str(cwd))).resolve()
-    except OSError:
-        return True
-    return there != here and here not in there.parents
-
-
-def is_denied(tool: str, args: dict, data: dict | None = None) -> bool:
-    data = data if data is not None else load_deny()
-    # R299: `then` is a command in its own right — a deny rule that matches
-    # it as a run_command (or as a wait_until command) refuses the call.
-    then = str((args or {}).get("then") or "").strip() if tool == "wait_until" else ""
-    if then and data and (_matches("run_command", {"command": then}, data)
-                 or _matches("wait_until", {"command": then}, data)):
-        return True
-    return _is_denied_inner(tool, args, data)
-
-
-def _is_denied_inner(tool: str, args: dict, data: dict | None = None) -> bool:
-    """R120: a matching denylist rule skips the approval prompt entirely and
-    auto-refuses — no question asked. Checked before the allowlist by the
-    caller (agent.py); an empty/missing denylist.yaml (the common case)
-    means nothing is ever denied by policy. R170a: a present-but-corrupt
-    denylist.yaml raises `ApproveLoadError` (via `load_deny`) instead of
-    silently behaving like an empty one — the caller must fail closed."""
-    data = data if data is not None else load_deny()
-    if not data:
-        return False
-    return _matches(tool, args, data)
 
 
 def legacy_rules(data: dict | None = None) -> list[str]:
@@ -688,6 +497,12 @@ def audit(data: dict | None = None) -> dict[str, list[tuple[str, str]]]:
 def prune(data: dict | None = None) -> int:
     """R336: drop what `audit` reports (every duplicate but the first, every
     legacy and exact-only rule). Returns how many were removed."""
+    from .paths import file_lock
+    with file_lock(_path()):     # R718: or a rule another Aurora adds meanwhile is lost
+        return _prune(data)
+
+
+def _prune(data: dict | None) -> int:
     data = data if data is not None else load()
     removed = 0
     for tool, found in audit(data).items():
@@ -754,134 +569,3 @@ def _rule_for(tool: str, args: dict) -> str:
     return _norm_path(args.get("path", "")) or "*"
 
 
-def add_rule(tool: str, args: dict) -> str:
-    """Persist an 'always allow' answer. Returns the stored rule for
-    display. R120 bug fix: used to do `data[tool].append(...)`, which
-    KeyError'd for any tool name outside the fixed `_TOOLS` tuple — an
-    extension's tool (e.g. `mcp_github_create_issue`) crashed the turn
-    instead of persisting the rule. `setdefault` handles any tool name."""
-    rule = _rule_for(tool, args)
-    with file_lock(_path()):          # R531: two Auroras answering "always" at once both keep their rule
-        data = load()
-        if rule and rule not in data.setdefault(tool, []):
-            data[tool].append(rule)
-            save(data)
-    return rule
-
-
-def add_deny_rule(tool: str, args: dict) -> str:
-    """Persist an 'always DENY' answer (R120) — same rule shape as
-    add_rule, opposite file and meaning."""
-    rule = _rule_for(tool, args)
-    with file_lock(_deny_path()):     # R531
-        data = load_deny()
-        if rule and rule not in data.setdefault(tool, []):
-            data[tool].append(rule)
-            save_deny(data)
-    return rule
-
-
-def diff_preview(tool: str, args: dict) -> str:
-    """A short unified diff for write/edit; empty for run_command. Must never
-    raise: it runs inside the agent loop AFTER the assistant message (with
-    its tool_use) is already in history — an exception here (binary target,
-    permission error) would kill the turn and leave that tool_use dangling,
-    poisoning every later request."""
-    try:
-        body = _diff_preview(tool, args)
-    except Exception as e:
-        body = f"[diff unavailable: {e.__class__.__name__}: {e}]"
-    return _rewind_note(tool, args) + body
-
-
-_PATH_TOOLS = ("write_file", "edit_file", "apply_patch")
-
-
-def _rewind_note(tool: str, args: dict) -> str:
-    """R130: warn, at the approval prompt, when a mutation lands OUTSIDE the
-    tree /rewind can restore.
-
-    R47 checkpoints the working tree before every approved mutation, but its
-    work-tree is the cwd — so a write to `~/Desktop/x.md` or a sibling
-    project is snapshotted by nothing, and `/rewind` silently cannot undo
-    it. R30's system prompt actively pushes the model toward absolute and
-    `~` paths, so this is a normal case, not an exotic one.
-
-    Same principle as R95a: the approval prompt is what buys consent, so it
-    must not imply an undo guarantee that doesn't exist. A note here, not a
-    refusal — writing outside the project is legitimate; being told it is
-    unrecoverable is the point. `run_command` is deliberately excluded: what
-    a shell command touches isn't knowable from its arguments, so a note
-    keyed on them would be guesswork in both directions."""
-    if tool not in _PATH_TOOLS:
-        return ""
-    path = args.get("path", "")
-    if not path or rewind.covers(path):
-        return ""
-    return ("[note: outside the checkpointed tree — /rewind cannot undo "
-            "this write]\n")
-
-
-def _raw_lines(path: Path) -> list[str]:
-    """R324: the file as the write will see it — no universal-newline
-    translation, so `\\r\\n` and a lone `\\r` are not folded into `\\n`."""
-    with path.open("r", encoding="utf-8", newline="") as f:
-        return f.read().split("\n")
-
-
-def _diff_preview(tool: str, args: dict) -> str:
-    if tool == "write_file":
-        path = Path(args["path"]).expanduser()
-        old = _raw_lines(path) if path.is_file() else []
-        new = args.get("content", "").split("\n")
-        d = difflib.unified_diff(old, new, "before", "after", lineterm="")
-    elif tool == "edit_file":
-        path = Path(args["path"]).expanduser()
-        if not path.is_file():
-            return "[new edit — file does not exist]"
-        from .tools import _read_for_edit
-        text, _crlf = _read_for_edit(path)
-        # R95a: honour replace_all. The preview must show what the edit will
-        # ACTUALLY do — a fixed count of 1 here previewed one changed line
-        # while `tools.edit_file(replace_all=True)` then changed every
-        # occurrence, so the human approved a diff that wasn't the change.
-        old, new = args.get("old", ""), args.get("new", "")
-        count = -1 if args.get("replace_all") else 1
-        # R324: the preview must not show a change the tool will refuse.
-        n = text.count(old)
-        after = None
-        if n == 0:
-            from .patch import whitespace_edit                  # R457: as the tool will
-            after = whitespace_edit(text, old, new)
-            if after is None:
-                return "[edit will fail: `old` not found — nothing changes]"
-        if n > 1 and count == 1:
-            return (f"[edit will fail: `old` occurs {n} times and replace_all "
-                    "is not set — nothing changes]")
-        d = difflib.unified_diff(
-            text.split("\n"),
-            (after if after is not None else text.replace(old, new, count)).split("\n"),
-            "before", "after", lineterm="")
-    elif tool == "apply_patch":
-        path = Path(args["path"]).expanduser()
-        if not path.is_file():
-            return "[error: no such file — apply_patch requires an existing file]"
-        # R97, same principle as R95a: show what the patch will ACTUALLY do,
-        # by really parsing+applying it here — never the model's raw
-        # submitted diff text verbatim, which may not match what apply()
-        # will really produce (or may fail outright; that failure surfaces
-        # to the human as the preview itself, via diff_preview()'s outer
-        # exception guard, rather than only being discovered after approval)
-        from . import patch as patchmod
-        from .tools import _read_for_edit
-        text, _crlf = _read_for_edit(path)
-        hunks = patchmod.parse(args.get("diff", ""))
-        new_text = patchmod.apply(text, hunks)
-        d = difflib.unified_diff(text.split("\n"), new_text.split("\n"),
-                                 "before", "after", lineterm="")
-    else:
-        return ""
-    lines = list(d)
-    if len(lines) > 60:
-        lines = lines[:60] + [f"... (+{len(lines) - 60} more diff lines)"]
-    return "\n".join(lines)

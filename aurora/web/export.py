@@ -18,7 +18,7 @@ _CSS = (
     "body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,'Segoe UI',Roboto,'Noto Sans','DejaVu Sans',sans-serif}"
     "main{max-width:820px;margin:0 auto;padding:32px 16px 64px}"
     "header{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:32px}"
-    "h1{font-size:24px;line-height:1.3;margin:0 0 8px;overflow-wrap:anywhere}"
+    "h1{font-size:24px;line-height:1.3;margin:0 0 8px;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}"
     ".meta{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}"
     ".meta li{font-size:13px;color:var(--dim);background:var(--box);border:1px solid var(--line);border-radius:999px;padding:2px 10px}"
     ".turn{margin:0 0 32px;padding-top:16px;border-top:1px solid var(--line)}.turn:first-of-type{border-top:0;padding-top:0}"
@@ -58,8 +58,16 @@ def _when(ts: str) -> str:
 
 # ── a small, safe Markdown → HTML for the answers (escaped first; links only http(s)) ──
 _CODE = re.compile(r"`([^`\n]+)`")
-_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
-_URL = re.compile(r"(?<![\"'=>])\b(https?://[^\s<]+[^\s<.,;:!?)\]'\"])")
+_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)")   # R687: one pair of () may be in it
+_URL = re.compile(r"(?<![\"'=>])\b(https?://[^\s<\x00]+)")
+
+
+def _bare_url(u: str) -> tuple[str, str]:
+    """R694: (the address, what follows it): closing punctuation is not part of it, a ")" that closes its own "(" is."""
+    k = len(u)
+    while k and (u[k - 1] in ".,;:!?]'\">*~" or (u[k - 1] == ")" and u.count(")", 0, k) > u.count("(", 0, k))):
+        k -= 1
+    return u[:k], u[k:]
 
 
 def _inline(t: str) -> str:
@@ -73,7 +81,10 @@ def _inline(t: str) -> str:
         return f"\x00{len(keep) - 1}\x00"
     t = _CODE.sub(lambda m: stash(f"<code>{_e(m.group(1))}</code>"), t)
     t = _LINK.sub(lambda m: stash(f'<a href="{_e(m.group(2))}">{_e(m.group(1))}</a>'), t)
-    t = _URL.sub(lambda m: stash(f'<a href="{_e(m.group(1))}">{_e(m.group(1))}</a>'), t)
+    def bare(m):
+        u, rest = _bare_url(m.group(1))
+        return stash(f'<a href="{_e(u)}">{_e(u)}</a>') + rest if not u.endswith("://") else m.group(0)
+    t = _URL.sub(bare, t)
     t = _e(t)
     t = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", t)
     t = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?!\w)|(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w])", lambda m: f"<em>{m.group(1) or m.group(2)}</em>", t)
@@ -85,10 +96,14 @@ _LI = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
 
 
 def _cells(line: str) -> list:
-    return [c.strip() for c in line.strip().strip("|").split("|")]
+    row = re.sub(r"^\||(?<!\\)\|$", "", line.strip())      # R687: "\|" is a bar inside a cell
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", row)]
 
 
-def markdown(src: str) -> str:
+MAX_QUOTES = 16   # R636: deeper quotes stay plain text (each level used to recurse)
+
+
+def markdown(src: str, depth: int = 0) -> str:
     lines, out, i = str(src or "").replace("\r\n", "\n").split("\n"), [], 0
     para = []
 
@@ -114,11 +129,11 @@ def markdown(src: str) -> str:
             flush(); n = len(h.group(1)); out.append(f"<h{n}>{_inline(h.group(2))}</h{n}>"); i += 1; continue
         if re.match(r"^\s*([-*_])(\s*\1){2,}\s*$", ln):
             flush(); out.append("<hr>"); i += 1; continue
-        if ln.lstrip().startswith(">"):
+        if ln.lstrip().startswith(">") and depth < MAX_QUOTES:
             flush(); body = []
             while i < len(lines) and lines[i].lstrip().startswith(">"):
                 body.append(re.sub(r"^\s*>\s?", "", lines[i])); i += 1
-            out.append(f"<blockquote>{markdown(chr(10).join(body))}</blockquote>"); continue
+            out.append(f"<blockquote>{markdown(chr(10).join(body), depth + 1)}</blockquote>"); continue
         if "|" in ln and i + 1 < len(lines) and re.match(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$", lines[i + 1]):
             flush(); head = _cells(ln); i += 2; rows = []
             while i < len(lines) and "|" in lines[i] and lines[i].strip():
@@ -136,6 +151,7 @@ def markdown(src: str) -> str:
 def _list(lines, i):
     """A list, nested by indentation: (html, first line after it). R437: no shared state, exports run in parallel threads."""
     m = _LI.match(lines[i]); ind = len(m.group(1)); tag = "ol" if m.group(2)[0].isdigit() else "ul"
+    first = int(m.group(2)[:-1]) if tag == "ol" else 1
     items = []
     while i < len(lines):
         m = _LI.match(lines[i])
@@ -150,16 +166,31 @@ def _list(lines, i):
         else:
             break
     li = "".join("<li>" + (_e(t[:2]) + _inline(t[3:]) if t.startswith(("☑ \x01", "☐ \x01")) else _inline(t)) + sub + "</li>" for t, sub in items)
-    return f"<{tag}>{li}</{tag}>", i
+    start = f' start="{first}"' if first != 1 else ""      # R687: a list that starts at 3 shows 3
+    return f"<{tag}{start}>{li}</{tag}>", i
 
 
 LONG_LINES, LONG_CHARS, PREVIEW_LINES = 15, 1200, 6
 
 
+_NOTES = re.compile(r"\[(Note|File): ([^\]\n]*)\]\n.*?\n\[End of (?:note|file)\]\n\n", re.S)
+
+
+def _without_notes(text: str) -> str:
+    """R634/R636: notes and files sent with a message show as their titles; a share link must not publish their text."""
+    pos, names = 0, {"Note": [], "File": []}
+    while (m := _NOTES.match(text, pos)):
+        names[m.group(1)].append(m.group(2) or "Untitled")
+        pos = m.end()
+    line = " · ".join(p + ", ".join(v) for p, v in (("📝 ", names["Note"]), ("📎 ", names["File"])) if v)
+    return f"{line}\n{text[pos:]}" if line else text
+
+
 def _plain_title(text: str) -> str:
     """The first line with words, without Markdown marks, for the title."""
     for ln in text.split("\n"):
-        t = re.sub(r"[#*_`\[\]|~]+", "", re.sub(r"^\s*>+", "", ln)).strip(" -:")
+        t = re.sub(r"[#*`\[\]|~]+", "", re.sub(r"^\s*>+", "", ln))
+        t = re.sub(r"(?<![^\W_])_+|_+(?![^\W_])", "", t).strip(" -:")       # R694: "my_file.py" keeps its underscore
         t = " ".join(t.split())
         if len(t) >= 3:
             return t[:80]
@@ -219,12 +250,12 @@ def render(sid: str, level: str = "brief", title: str = "", upto: int | None = N
     """The HTML document for session `sid` (the caller has checked that it exists). `upto`: only the first that
     many session records (R454: a share link's snapshot)."""
     full = level == "full"
-    turns, first, start, end, models = [], "", "", "", []
+    turns, start, end = [], "", ""
     cur = None
     size, trimmed = 0, False
 
     def new_turn(prompt="", ts=""):
-        t = {"prompt": prompt, "ts": ts, "body": [], "steps": []}
+        t = {"prompt": prompt, "ts": ts, "body": [], "steps": [], "asked": False, "title": ""}
         turns.append(t)
         return t
     for i, r in enumerate(service.session_records(sid)):
@@ -239,16 +270,21 @@ def render(sid: str, level: str = "brief", title: str = "", upto: int | None = N
         ts = _when(r.get("ts"))
         start = start or ts
         end = ts or end
-        if ev == "user":
-            first = first or _plain_title(str(r.get("text") or ""))
-            cur = new_turn(str(r.get("text") or ""), ts)
+        if ev == "web_retry":                 # R665: a retried or edited prompt and its answer are not shown
+            while turns and not turns.pop()["asked"]:
+                pass
+            cur = turns[-1] if turns else None
+        elif ev == "user":
+            said = str(r.get("text") or "")
+            brief = _without_notes(said)
+            cur = new_turn(said if full else brief, ts)
+            cur["asked"], cur["title"] = True, _plain_title(brief.split("\n", 1)[-1] if brief != said else said)
         elif ev == "assistant":
             cur = cur or new_turn()
             m = r.get("model") or "?"
-            if m not in models:
-                models.append(m)
             if cur["steps"]:
                 cur["body"].append(_steps(cur["steps"])); cur["steps"] = []
+            cur.setdefault("models", []).append(m)
             cur["body"].append(f'<div class="ans"><p class="lbl"><b>Aurora</b><span>{_e(m)}</span>'
                                f'{"<span>" + _e(ts) + "</span>" if ts else ""}</p><div class="md">{markdown(r.get("text"))}</div></div>')
         elif full and ev == "thinking":
@@ -265,6 +301,7 @@ def render(sid: str, level: str = "brief", title: str = "", upto: int | None = N
                 out += f"\n[… {lost} more characters not kept in the session log]"
             head, args = _call(r.get("name"), r.get("args"))
             cur["steps"].append(("tool", head, (args + "\n\n── output ──\n" if args else "") + (out or "(no output)")))
+    models = list(dict.fromkeys(m for t in turns for m in t.get("models", [])))
     parts = []
     n = 0
     for t in turns:
@@ -276,7 +313,7 @@ def render(sid: str, level: str = "brief", title: str = "", upto: int | None = N
             you = (f'<div class="you"><p class="lbl"><b>You</b><span>#{n}</span>{"<span>" + _e(t["ts"]) + "</span>" if t["ts"] else ""}</p>'
                    f'{_prompt(t["prompt"])}</div>')
         parts.append(f'<section class="turn">{you}{"".join(t["body"])}</section>')
-    name = title or first or "Aurora chat"
+    name = title or next((t["title"] for t in turns if t["title"]), "") or "Aurora chat"
     what = "prompts, thinking, tool calls and answers" if full else "prompts and final answers"
     when = start if not end or end[:10] != start[:10] else start + (" – " + end[11:] if end != start else "")
     if end and end[:10] != start[:10]:

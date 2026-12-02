@@ -25,6 +25,8 @@ const ATTEMPTS: usize = 3;
 const RATE_LIMIT_BACKOFF: [f64; 2] = [1.0, 3.0];
 const RATE_LIMIT_BACKOFF_CAP: f64 = 30.0;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Python's `live_context_limit` waits 4 s.
+const LIVE_LIMIT_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 struct Endpoints {
@@ -63,6 +65,8 @@ enum Failure {
     /// Connection-level trouble worth another attempt.
     Transport(&'static str, String),
     Fatal(ProviderError),
+    /// An `error` chunk inside a 200 stream.
+    Stream(String),
 }
 
 fn transport_kind(e: &reqwest::Error) -> &'static str {
@@ -242,6 +246,33 @@ impl OpenAiCompat {
         self.base_urls[0].clone()
     }
 
+    /// R2/R223, Python `live_context_limit`: the real context window of a local server. llama.cpp's `/props`
+    /// describes whatever is loaded, so only the `model: local` sentinel trusts it (a LAN gateway may route other
+    /// names to remote models); Ollama's `/api/show` answers by name, under `<general.architecture>.context_length`.
+    /// None for a public endpoint, a server that does not say, or any error.
+    pub async fn live_context_limit(&self, model: &str) -> Option<u64> {
+        let url = self.pick_endpoint().await;
+        if url.is_empty() || !is_lan_host(&url) || (!self.ollama && model != "local") {
+            return None;
+        }
+        let base = url.strip_suffix("/v1").unwrap_or(&url);
+        let client = self.client_for(&url);
+        let req = if self.ollama {
+            client.post(format!("{base}/api/show")).json(&json!({"name": model}))
+        } else {
+            client.get(format!("{base}/props"))
+        };
+        let v: Value = self.auth(req.timeout(LIVE_LIMIT_TIMEOUT)).send().await.ok()?.json().await.ok()?;
+        let n = if self.ollama {
+            let info = &v["model_info"];
+            let arch = info["general.architecture"].as_str()?;
+            info[format!("{arch}.context_length")].clone()
+        } else {
+            v["default_generation_settings"]["n_ctx"].clone()
+        };
+        n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)).filter(|n| *n > 0)
+    }
+
     fn forget_endpoint(&self) {
         self.endpoints.lock().expect("endpoint lock").working_at = None;
     }
@@ -285,7 +316,10 @@ impl OpenAiCompat {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<f64>().ok());
-            let body: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
+            let body: String = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                t = resp.text() => t,
+            }.unwrap_or_default().chars().take(300).collect();
             if status == 429 {
                 return Err(Failure::RateLimited(body, retry_after));
             }
@@ -313,6 +347,10 @@ impl OpenAiCompat {
                 }
                 // one garbled SSE line must not kill the stream
                 let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                if let Some(msg) = stream_error(&v) {
+                    // R636: OpenRouter reports a failure after the 200 as an `error` chunk
+                    return Err(Failure::Stream(msg));
+                }
                 apply_chunk(&v, result, pending, sink);
             }
             if ended {
@@ -320,6 +358,13 @@ impl OpenAiCompat {
             }
         }
     }
+}
+
+/// The message of an SSE chunk that carries an error instead of text, or None.
+fn stream_error(v: &Value) -> Option<String> {
+    let e = v.get("error").filter(|e| !e.is_null())?;
+    let msg = e.get("message").and_then(Value::as_str).or(e.as_str()).map(str::to_string).unwrap_or_else(|| e.to_string());
+    Some(msg.chars().take(300).collect())
 }
 
 fn apply_chunk(
@@ -342,7 +387,7 @@ fn apply_chunk(
         result.stop_reason = fr.to_string();
     }
     let Some(delta) = ch.get("delta") else { return };
-    if let Some(rc) = delta.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(rc) = ["reasoning_content", "reasoning"].iter().find_map(|k| delta.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())) {
         result.reasoning_chars += rc.chars().count() as u64;
         sink(StreamChunk::Think(rc));
     }
@@ -425,7 +470,10 @@ impl Provider for OpenAiCompat {
         cancel: &CancellationToken,
     ) -> Result<TurnResult, ProviderError> {
         // Pinned for the whole request and its retries.
-        let base = self.pick_endpoint().await;
+        let base = tokio::select! {      // R636: Stop works while the endpoints are still being tried
+            _ = cancel.cancelled() => return Ok(TurnResult { stop_reason: "cancelled".into(), ..Default::default() }),
+            b = self.pick_endpoint() => b,
+        };
         let payload = self.payload(&request);
         let mut result = TurnResult::default();
         let mut pending = BTreeMap::new();
@@ -439,6 +487,7 @@ impl Provider for OpenAiCompat {
                     let kind = match &failure {
                         Failure::RateLimited(..) => "RateLimited",
                         Failure::Transport(k, _) => k,
+                        Failure::Stream(_) => "ProviderError",
                         Failure::Fatal(_) => unreachable!(),
                     };
                     if !result.text.is_empty() {
@@ -451,6 +500,7 @@ impl Provider for OpenAiCompat {
                     }
                     let last = attempt + 1 == ATTEMPTS;
                     match failure {
+                        Failure::Stream(msg) => return Err(ProviderError::Failed(format!("{} stream error: {msg}", self.name))),
                         Failure::RateLimited(body, retry_after) => {
                             if last {
                                 return Err(ProviderError::Failed(format!("{} rate-limited (429): {body}", self.name)));

@@ -1,10 +1,11 @@
 """Build 03-FEATURE-PARITY.md: one row per requirement R1..Rmax with its
 status in the Rust core. Titles come from the spec (CHANGELOG_TECHNICAL.md,
 R1-R293) and requirements/*.md (R223 on); statuses from parity-status.yaml.
-Every number without a status is NOT_STARTED. Run from anywhere:
+Every requirement needs an entry (NOT_STARTED included): `--check` fails on a
+number with none, so a new requirement cannot slip in unclassified. Run from anywhere:
 
     python documents/migration/build_parity.py          # rewrite the table
-    python documents/migration/build_parity.py --check  # exit 1 if stale
+    python documents/migration/build_parity.py --check  # exit 1 if stale, untested or unclassified
 """
 
 import re
@@ -81,6 +82,33 @@ def compat_tests() -> dict[int, list[str]]:
     return out
 
 
+def crate_tests() -> dict[int, list[str]]:
+    """A Rust-internal fix with no Python behaviour to compare (a parser's speed, a panic) is shown by its crate's
+    own tests: a requirement named in a crate's `tests.rs` or below a `#[cfg(test)]` line counts as `cargo:<crate>`."""
+    out: dict[int, list[str]] = {}
+    for f in sorted((ROOT / "crates").glob("*/src/**/*.rs")):
+        text = f.read_text(encoding="utf-8")
+        if f.name != "tests.rs":
+            text = text.partition("#[cfg(test)]")[2]
+        crate = "cargo:" + f.relative_to(ROOT / "crates").parts[0]
+        for n in sorted({int(x) for x in re.findall(r"\bR(\d+)\b", text)}):
+            if crate not in out.setdefault(n, []):
+                out[n].append(crate)
+    return out
+
+
+def all_tests() -> dict[int, list[str]]:
+    out = {n: list(v) for n, v in compat_tests().items()}
+    for n, names in crate_tests().items():
+        out.setdefault(n, []).extend(names)
+    return out
+
+
+def unclassified() -> list[int]:
+    marks = statuses()
+    return [n for n in range(1, highest() + 1) if n not in marks]
+
+
 def coverage(marks, tests) -> dict[int, list[str]]:
     """A requirement is covered by a test that names it, or names the port (the R<n> its note cites)."""
     out = {}
@@ -94,13 +122,13 @@ def coverage(marks, tests) -> dict[int, list[str]]:
 
 def uncovered() -> list[int]:
     marks = statuses()
-    cov = coverage(marks, compat_tests())
+    cov = coverage(marks, all_tests())
     return [n for n, (status, _) in sorted(marks.items()) if status in ("PORTED", "PARTIAL") and not cov[n]]
 
 
 def render() -> str:
     top, names, marks = highest(), titles(), statuses()
-    cov = coverage(marks, compat_tests())
+    cov = coverage(marks, all_tests())
     names = {**commit_titles(), **names}
     counts = dict.fromkeys(STATUSES, 0)
     rows = []
@@ -119,8 +147,9 @@ def render() -> str:
         "PORTED means the Rust core does it and a test shows it; PARTIAL means part of it is\n"
         "there (the note says what is missing); NOT_APPLICABLE is a removed or Python-only\n"
         "requirement. The Compat test column names the differential tests\n"
-        "(`tests/test_rust_<name>.py`) that check it against Python (N4): PORTED and PARTIAL\n"
-        "rows must have one, and `--check` fails when one does not.\n\n"
+        "(`tests/test_rust_<name>.py`) that check it against Python (N4), and `cargo:<crate>` for\n"
+        "a Rust-internal fix shown by its crate's own tests: PORTED and PARTIAL rows must have one,\n"
+        "and `--check` fails when one does not, or when a requirement has no entry at all.\n\n"
         "| Req | What | Rust core | Compat test | Note |\n|---|---|---|---|---|\n" + "\n".join(rows) + "\n"
     )
 
@@ -128,6 +157,8 @@ def render() -> str:
 if __name__ == "__main__":
     text = render()
     if "--check" in sys.argv:
+        if missing := unclassified():
+            sys.exit("no entry in parity-status.yaml: " + ", ".join(f"R{n}" for n in missing))
         if missing := uncovered():
             sys.exit("ported without a differential test: " + ", ".join(f"R{n}" for n in missing))
         current = OUT.read_text(encoding="utf-8") if OUT.exists() else ""

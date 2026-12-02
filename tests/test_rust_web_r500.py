@@ -1,7 +1,8 @@
-"""R500 — the web page's safety on the Rust core: the path guard (R450) answers
+"""R500, R710 — the web page's safety on the Rust core: the path guard (R450) answers
 as `aurora/guard.py` does, and a web turn runs on the Rust core with the guard
 on, so a prompt-injected read of a secret is refused the same way."""
 
+from tests import pyguard
 import json
 import os
 import subprocess
@@ -45,25 +46,23 @@ def test_guard_matches_python(aurora_rs, tree, monkeypatch):
     monkeypatch.chdir(tmp / "proj")
     from aurora import guard
     monkeypatch.setattr(guard, "WEB", True)
-    want = [guard.check(c["tool"], c["args"]) for c in cases]
+    want = [pyguard.check(c["tool"], c["args"]) for c in cases]
     bad = [(c, g, w) for c, g, w in zip(cases, got["checks"], want) if g != w]
     assert not bad, f"{len(bad)} of {len(cases)} differ; first: {bad[0]}"
-    assert got["grep_excludes"] == guard.grep_excludes()
+    assert got["grep_excludes"] == pyguard.grep_excludes()
     assert sum(bool(w) for w in want) > 40
 
 
 def test_a_web_turn_on_the_rust_core_refuses_a_secret_read(aurora_rs, tmp_path, monkeypatch):
     """The web page's WebSession on core: rust — the core starts with --web and the guard refuses."""
     got = {}
-    for core in ("python", "rust"):
+    for core in ("rust",):
         model = _Model([_tool_call("read_file", {"path": "~/.ssh/id_rsa"}, "c1"), _sse({"content": "ok"})])
         try:
             home, work, cfg, env = _setup(tmp_path / core[:2], model.url)
-            cfg.write_text(cfg.read_text() + f"  core: {core}\n")
             for k, v in env.items():
                 monkeypatch.setenv(k, v)
             monkeypatch.setenv("AURORA_RS", aurora_rs)
-            monkeypatch.delenv("AURORA_CORE", raising=False)        # this test picks each core itself
             monkeypatch.chdir(work)
             from aurora.engine import Engine
             from aurora.web.core import WebSession
@@ -71,7 +70,7 @@ def test_a_web_turn_on_the_rust_core_refuses_a_secret_read(aurora_rs, tmp_path, 
             s = WebSession(e, approve_timeout=0.5, auto_approve=False)
             from tests.test_rust_core_r499 import _FE
             e.send("read my key", _FE("n"))
-            assert (core == "rust") == (getattr(e, "_rust_core", None) is not None)
+            assert getattr(e, "_rust_core", None) is not None
             if getattr(e, "_rust_core", None):
                 assert e._rust_core.key[2] is True          # started with --web
                 e._rust_core.close()
@@ -82,7 +81,6 @@ def test_a_web_turn_on_the_rust_core_refuses_a_secret_read(aurora_rs, tmp_path, 
             service.set_web_guard(False)
         _sid, recs, _ = _records(home)
         got[core] = [r.get("output") for r in recs if r["event"] == "tool"]
-    assert got["rust"] == got["python"]
     assert got["rust"][0].startswith("[blocked on the web page: ~/.ssh/id_rsa (key/credential folder)]")
 
 
@@ -94,7 +92,7 @@ def test_a_web_turn_on_the_rust_core_boxes_commands(aurora_rs, tmp_path, monkeyp
     from tests.test_rust_compat_r482 import _cmd_call
     from tests.test_rust_core_r499 import _FE
     seen = {}
-    for core in ("python", "rust"):
+    for core in ("rust",):
         model = _Model([_cmd_call("echo ok > in_ws.txt; echo x > ~/escape.txt; cat ~/.ssh/id_x"), _sse({"content": "done"})])
         try:
             home, work, cfg, env = _setup(tmp_path / core[:2], model.url)
@@ -102,11 +100,10 @@ def test_a_web_turn_on_the_rust_core_boxes_commands(aurora_rs, tmp_path, monkeyp
             (fake_home / ".ssh").mkdir(parents=True)
             (fake_home / ".ssh" / "id_x").write_text("PRIVATE")
             env["HOME"] = str(fake_home)
-            cfg.write_text(cfg.read_text().replace("sandbox: off", "sandbox: web") + f"  core: {core}\n")
+            cfg.write_text(cfg.read_text().replace("sandbox: off", "sandbox: web"))
             for k, v in env.items():
                 monkeypatch.setenv(k, v)
             monkeypatch.setenv("AURORA_RS", aurora_rs)
-            monkeypatch.delenv("AURORA_CORE", raising=False)        # this test picks each core itself
             monkeypatch.chdir(work)
             from aurora import service
             from aurora.engine import Engine
@@ -117,7 +114,7 @@ def test_a_web_turn_on_the_rust_core_boxes_commands(aurora_rs, tmp_path, monkeyp
                 pytest.skip(f"the box cannot run here: {problem}")
             WebSession(e, approve_timeout=0.5, auto_approve=False)
             e.send("go", _FE("y"))
-            assert (core == "rust") == (getattr(e, "_rust_core", None) is not None)
+            assert getattr(e, "_rust_core", None) is not None
             if getattr(e, "_rust_core", None):
                 e._rust_core.close()
         finally:
@@ -127,4 +124,4 @@ def test_a_web_turn_on_the_rust_core_boxes_commands(aurora_rs, tmp_path, monkeyp
             tools.disable_sandbox()
         result = json.dumps(model.requests[-1]["messages"][-1])
         seen[core] = ((work / "in_ws.txt").exists(), (fake_home / "escape.txt").exists(), "PRIVATE" in result)
-    assert seen["python"] == seen["rust"] == (True, False, False), seen
+    assert seen["rust"] == (True, False, False), seen

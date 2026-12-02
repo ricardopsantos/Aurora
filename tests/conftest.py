@@ -4,12 +4,13 @@
 mutable state, set by every `Engine()` construction. Without this, a test
 that builds an Engine with extensions configured and forgets to reset them
 (or fails before reaching its own cleanup) leaks specs/runners into every
-later test that calls `tools.specs()`/`tools.run_tool()` — flaky failures
+later test that calls `tools.specs()`/`pytools.run_tool()` — flaky failures
 that depend on test ORDER, the worst kind to debug. Autouse + session-wide
 so every test gets a clean slate on entry and exit, structurally, instead
 of relying on each test remembering its own `tools.set_extensions([], {})`
 in a `finally`."""
 
+from tests import pytools
 import json
 import os
 from pathlib import Path
@@ -98,67 +99,60 @@ def box_home_root(tmp_path):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def pytest_configure(config):
-    config.addinivalue_line("markers", "python_loop: this test is about the Python loop itself; never route it to Rust")
-
-
-# ── R507: with AURORA_CORE=rust, a test that calls agent.run_turn directly runs it on the Rust loop too ─────────────
-class _LoopOnlyEngine:
-    """What rustcore.run_turn needs from an engine, for a bare agent.run_turn call: the caller's history list (grown in
-    place), its system prompt and cap, a config naming the model, and the caller's provider object (bridged)."""
-
-    class _Stats:
-        limit = 0
-
-    class _Log:
-        def log(self, *a, **k):
-            pass
-
-    def __init__(self, cfg, provider, messages, system, max_iterations):
-        self.config_path, self.messages, self.system, self.max_iterations = str(cfg), messages, system, max_iterations
-        self.runtime, self.compactions, self.session = {}, 0, self._Log()
-        self._provider_for = lambda *a, **k: provider
-
-    def context_stats(self):
-        return self._Stats()
-
-
-def on_rust_loop() -> bool:
-    """R508: a test's turns run on the Rust loop unless AURORA_CORE=python (or there is no aurora-rs)."""
-    from aurora import rustcore
-    return os.environ.get("AURORA_CORE", "").strip().lower() != "python" and rustcore.binary() is not None
-
-
+# ── R507: every test's turns run on the Rust core ────────────────────────────────────────────────────────────────────
 @pytest.fixture(autouse=True)
-def _run_turn_on_the_rust_loop(monkeypatch, tmp_path_factory, request):
-    if not on_rust_loop() or request.node.get_closest_marker("python_loop"):
-        yield
-        return
-    from aurora import agent, rustcore
-    real = agent.run_turn
-    made = []
+def _turns_on_the_rust_core(monkeypatch):
+    """An engine built without a config file gets one for its turn, and its provider object is bridged. The bare turns
+    of tests/loop.py close their cores here."""
+    import shutil as _sh
 
-    def run_turn(provider, model, messages, system, cb, max_iterations, tools_enabled):
-        if not on_rust_loop() or (cb.plan_mode and cb.plan_mode()):
-            # a test that switched to the Python core, or plan mode (rustcore.unsupported): Python's loop
-            return real(provider, model, messages, system, cb, max_iterations, tools_enabled)
-        redact = "true" if cb.secret_challenge is not None else "false"   # how a bare call switches scanning on
-        cfg = tmp_path_factory.mktemp("loop") / "config.yaml"
-        cfg.write_text("providers:\n  p:\n    type: openai\n    base_url: http://127.0.0.1:9/v1\n"
-                       f"models:\n  - provider: p\n    model: {json.dumps(model or 'm')}\n    tools: true\n"
-                       f"runtime:\n  sandbox: off\n  redact_secrets: {redact}\n", encoding="utf-8")
-        e = _LoopOnlyEngine(cfg, provider, messages, system, max_iterations)
-        made.append(e)
-        return rustcore.run_turn(e, provider, model or "m", cb, tools_enabled)
+    from aurora import rustcore
+    from tests import loop
+    real = rustcore.run_turn
+    temp = []
 
-    run_turn.python_loop = real
+    def run_turn(engine, provider, model, cb, tools_enabled):
+        if getattr(engine, "config_path", None):
+            return real(engine, provider, model, cb, tools_enabled)
+        cfg = loop.write_config(model, cb.secret_challenge is not None)
+        temp.append(engine)
+        engine.config_path = str(cfg)
+        had = "_provider_for" in vars(engine)
+        if not had:
+            engine._provider_for = lambda *a, **k: provider
+        try:
+            return real(engine, provider, model or "m", cb, tools_enabled)
+        finally:
+            engine.config_path = None
+            if not had:
+                del engine._provider_for
+    real_compact = rustcore.compact
+
+    def compact(engine, provider, model, *a):
+        if getattr(engine, "config_path", None):
+            return real_compact(engine, provider, model, *a)
+        engine.config_path = str(loop.write_config(model, False))
+        temp.append(engine)
+        had = "_provider_for" in vars(engine)
+        if not had:
+            engine._provider_for = lambda *a, **k: provider
+        try:
+            return real_compact(engine, provider, model or "m", *a)
+        finally:
+            engine.config_path = None
+            if not had:
+                del engine._provider_for
+    monkeypatch.setattr(rustcore, "compact", compact)
     monkeypatch.setenv("AURORA_NO_LOCAL_CONFIG", "1")   # the shim's config is complete; never the machine's overlay
-    monkeypatch.setattr(agent, "run_turn", run_turn)
-    monkeypatch.setattr(rustcore, "_PY_RUN_TURN", run_turn)      # the engine's own turns are not "a replaced loop"
+    monkeypatch.setattr(rustcore, "run_turn", run_turn)
     yield
-    for e in made:
+    for e in loop.made + temp:
         if getattr(e, "_rust_core", None):
+            cfg = e._rust_core.key[0]
             e._rust_core.close()
+            if "aurora-loop-" in cfg:
+                _sh.rmtree(os.path.dirname(cfg), ignore_errors=True)
+    loop.made.clear()
 
 
 # R507: no test may change the real Aurora home (a test once overwrote the user's allowlist)
@@ -177,3 +171,29 @@ def pytest_sessionfinish(session, exitstatus):
     if changed:
         print(f"\nFAILED: tests changed the real ~/.aurora: {', '.join(changed)}")
         session.exitstatus = 1
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _wait_without_eval():
+    """Playwright polls a string wait_for_function with eval inside the page, which the page's own CSP (R454) refuses.
+    Poll with page.evaluate from here instead, so the CSP stays on in every browser test."""
+    try:
+        from playwright.sync_api import Page, TimeoutError as PWTimeout
+    except ImportError:
+        yield
+        return
+    import time
+    orig = Page.wait_for_function
+
+    def wait(self, expression, *, arg=None, timeout=None, polling=None):
+        end = time.monotonic() + (30_000 if timeout is None else timeout) / 1000
+        while True:
+            v = self.evaluate(expression, arg)
+            if v:
+                return v
+            if time.monotonic() > end:
+                raise PWTimeout(f"wait_for_function: still false: {expression}")
+            self.wait_for_timeout(50)
+    Page.wait_for_function = wait
+    yield
+    Page.wait_for_function = orig

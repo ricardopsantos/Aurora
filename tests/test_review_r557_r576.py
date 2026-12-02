@@ -1,5 +1,6 @@
 """R557-R576: 20 bugs and slow paths in the Rust core and the web page's server (owner, 2026-11-27).
 The Rust ones are tested in their crates (cargo test); this file covers the Python side and the shared rules."""
+from tests import pytools
 import json
 import urllib.error
 import urllib.request
@@ -154,36 +155,6 @@ def test_r562_cancelled_compaction_keeps_history(tmp_path, monkeypatch):
 
 
 # ── R563: the tokens/s clock starts at the first thought ──
-def test_r563_gen_clock_starts_at_reasoning(monkeypatch):
-    from aurora import agent
-    from aurora.providers.base import TurnResult
-    from tests.test_core import _cb
-    monkeypatch.setenv("AURORA_CORE", "python")              # the Python loop (the Rust one is tested in its crate)
-    now = [0.0]
-    monkeypatch.setattr(agent, "_gen_clock", lambda: now[0])
-
-    class Thinker:
-        on_think = None
-
-        def turn(self, model, messages, system, tools_, on_text, cancel):
-            now[0] = 1.0
-            if self.on_think:
-                self.on_think("hmm")
-            now[0] = 5.0
-            on_text("ok")
-            now[0] = 9.0
-            return TurnResult(text="ok", stop_reason="end", output_tokens=40)
-
-        def assistant_message(self, r):
-            return {"role": "assistant", "content": r.text}
-
-        def tool_result_message(self, call, output):
-            return {"role": "tool", "tool_call_id": call.id, "content": output}
-
-    p = Thinker()
-    t = agent.run_turn(p, "m", [], "", _cb(), 5, True)
-    assert t.gen_tokens == 40 and t.gen_secs == 8.0       # 9 - 1, not 9 - 5
-    assert p.on_think is None                             # restored after the request
 
 
 # ── R564: 429 as a whole number ──
@@ -198,20 +169,20 @@ def test_r564_rate_limit_hint_needs_a_whole_429():
 # ── R567: a background job is done when its shell exits ──
 def test_r567_job_done_with_a_lingering_child():
     import time as _t
-    jid = tools._start_background("sleep 20 & echo started", None)
+    jid = pytools._start_background("sleep 20 & echo started", None)
     try:
         end = _t.time() + 5
-        while _t.time() < end and tools.check_command(jid).startswith("[still running]"):
+        while _t.time() < end and pytools.check_command(jid).startswith("[still running]"):
             _t.sleep(0.05)
-        r = tools.check_command(jid)
+        r = pytools.check_command(jid)
         assert r.startswith("[exit 0]") and "started" in r, r
-        assert tools.cancel_command(jid) == f"[{jid}] kill signal sent"
+        assert pytools.cancel_command(jid) == f"[{jid}] kill signal sent"
         end = _t.time() + 5
-        while _t.time() < end and tools._BG_JOBS[jid].lingering:
+        while _t.time() < end and pytools._BG_JOBS[jid].lingering:
             _t.sleep(0.05)
-        assert not tools._BG_JOBS[jid].lingering
+        assert not pytools._BG_JOBS[jid].lingering
     finally:
-        tools._kill_group(tools._BG_JOBS[jid].proc, tools._BG_JOBS[jid].pgid)
+        pytools._kill_group(pytools._BG_JOBS[jid].proc, pytools._BG_JOBS[jid].pgid)
 
 
 # ── R577: note creation times never tie ──

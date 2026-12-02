@@ -77,6 +77,36 @@ def _words(cmd: str) -> list[str]:
         return cmd.split()
 
 
+# R591: the wrappers needs_terminal looks through, and their options that take a value
+_WRAPPER_ARG_OPTS = {"sudo": set("CDghpRrTtUu"), "doas": set("Cu"), "env": set("CSu"),
+                     "nice": set("n"), "time": set("fo"), "command": set()}
+
+
+def _after_wrapper(words: list[str]) -> list[str]:
+    """R591: the wrapped command of `sudo -u postgres psql`, `nice -n 10 htop` or
+    `env -u X vim`. Dropping only the dashed words kept an option's value, so
+    `postgres` was taken for the program and the hint never came."""
+    opts, i = _WRAPPER_ARG_OPTS[words[0]], 1
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            i += 1
+            break
+        if _ENV_ASSIGN.match(w):
+            i += 1
+            continue
+        if not w.startswith("-") or len(w) == 1:
+            break
+        if not w.startswith("--"):
+            for j, c in enumerate(w[1:], 1):
+                if c in opts:
+                    if j == len(w) - 1:
+                        i += 1          # the value is the next word
+                    break
+        i += 1
+    return words[i:]
+
+
 def needs_terminal(cmd: str) -> str | None:
     """A one-line hint when `cmd` needs a real terminal (a full-screen
     program, an editor, a REPL, a login), else None. stdin is /dev/null
@@ -85,8 +115,8 @@ def needs_terminal(cmd: str) -> str | None:
     words = _words(cmd)
     while words and _ENV_ASSIGN.match(words[0]):
         words = words[1:]
-    if words and words[0] in ("sudo", "doas", "env", "nice", "time", "command"):
-        words = [w for w in words[1:] if not w.startswith("-") and not _ENV_ASSIGN.match(w)]
+    if words and words[0] in _WRAPPER_ARG_OPTS:
+        words = _after_wrapper(words)
     if not words:
         return None
     prog, args = os.path.basename(words[0]), words[1:]
@@ -97,17 +127,58 @@ def needs_terminal(cmd: str) -> str | None:
         why = "is a full-screen program"
     elif prog in _REPLS and not args:
         why = "with no arguments is an interactive shell"
-    elif prog in ("ssh", "mosh"):
-        hosts = [a for a in args if not a.startswith("-")]
-        if len(hosts) <= 1 and "-V" not in args:
+    elif prog == "ssh":
+        if len(_ssh_operands(args)) <= 1 and "-V" not in args:
             why = "without a remote command opens an interactive login"
-    elif prog == "git" and args[:1] == ["commit"] and not any(
-            _gives_message(a) for a in args[1:]):
+    elif prog == "mosh":
+        hosts = [a for a in args if not a.startswith("-")]
+        if len(hosts) <= 1:
+            why = "without a remote command opens an interactive login"
+    elif prog == "git" and (sub := _git_subcommand(args))[:1] == ["commit"] and not any(
+            _gives_message(a) for a in sub[1:]):
         why = "without -m opens an editor"
     if why is None:
         return None
     return (f"`{words[0]}` {why}: it needs a terminal, which bash mode does not "
             "have. Run it outside Aurora (or in another terminal).")
+
+
+_SSH_ARG_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")   # ssh(1) options that take a value
+
+
+def _ssh_operands(args: list[str]) -> list[str]:
+    """R590: ssh's destination and remote command words, options and their
+    values left out (getopt rules: `-p 22`, `-p22`, `-vi key`). Counting every
+    word without a dash took `ssh -p 2222 host` for "host + a command", so
+    the login ran with no terminal and ended at once, without the hint."""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return out + args[i + 1:]
+        if a.startswith("-") and len(a) > 1 and not out:
+            for j, c in enumerate(a[1:], 1):
+                if c in _SSH_ARG_OPTS:
+                    if j == len(a) - 1:
+                        i += 1          # the value is the next word
+                    break
+        else:
+            out.append(a)
+        i += 1
+    return out
+
+
+_GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+
+
+def _git_subcommand(args: list[str]) -> list[str]:
+    """R601: git's arguments from the subcommand on, its global options (`-C dir`, `-c k=v`, `--no-pager`)
+    skipped. The hint only looked at the first word, so `git -C repo commit` opened no hint and the commit failed
+    for want of an editor."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in _GIT_VALUE_OPTS else 1
+    return args[i:]
 
 
 def _gives_message(arg: str) -> bool:

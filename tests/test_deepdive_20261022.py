@@ -1,11 +1,15 @@
 """Regression tests for the 2026-10-22 deep-dive (card 20261022-083449): R319+.
 Each was reproduced against the unfixed code first."""
 
+from tests import pypreview
+from tests import pytools
 import os
 
 import pytest
 
 from aurora import approve
+from tests import rules as rules_rs
+from tests import loop
 
 
 @pytest.fixture
@@ -15,8 +19,8 @@ def home(tmp_path, monkeypatch):
 
 
 def _stored_then(first, later, home):
-    approve.add_rule("run_command", {"command": first})
-    return approve.is_allowed("run_command", {"command": later})
+    rules_rs.add_rule("run_command", {"command": first})
+    return rules_rs.is_allowed("run_command", {"command": later})
 
 
 # ── R319: rules never store the harmless half of a payload ─────────────────
@@ -50,8 +54,8 @@ def test_flag_second_token_is_stored_whole():
 
 def test_old_stored_git_rules_become_inert(home):
     approve.save({"run_command": ["git -C", "git config"]})
-    assert not approve.is_allowed("run_command", {"command": "git -C / clean -fdx"})
-    assert not approve.is_allowed("run_command", {"command": "git config a b"})
+    assert not rules_rs.is_allowed("run_command", {"command": "git -C / clean -fdx"})
+    assert not rules_rs.is_allowed("run_command", {"command": "git config a b"})
 
 
 # ── R320: web_fetch's approval gate and its fetch agree on "private" ───────
@@ -93,7 +97,6 @@ def test_fetch_does_not_self_approve_a_dns_private_host(monkeypatch):
 
 # ── R321: a read after a write in the same round sees the write ────────────
 def test_read_after_edit_in_one_round_sees_the_edit(tmp_path, monkeypatch):
-    from aurora import agent
     from aurora.providers.base import ToolCall, TurnResult
     from tests.test_core import FakeProvider, _cb
     monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
@@ -105,7 +108,7 @@ def test_read_after_edit_in_one_round_sees_the_edit(tmp_path, monkeypatch):
              ToolCall("4", "grep", {"pattern": "new", "path": str(tmp_path)})]
     log = []
     prov = FakeProvider([TurnResult(tool_calls=calls), TurnResult(text="ok")])
-    agent.run_turn(prov, "m", [{"role": "user", "content": "go"}], "",
+    loop.run_turn(prov, "m", [{"role": "user", "content": "go"}], "",
                    _cb(log=log), 5, True)
     results = [o for k, *r in log if k == "result" for o in [r[1]]]
     assert "old" in results[0]
@@ -163,7 +166,7 @@ def test_umask_is_read_without_toggling_it(monkeypatch):
 def test_preview_keeps_mixed_line_endings(tmp_path):
     f = tmp_path / "m.txt"
     f.write_bytes(b"a\r\nb\rc\nd\n")
-    out = approve.diff_preview("edit_file", {"path": str(f), "old": "d", "new": "D"})
+    out = pypreview.diff_preview("edit_file", {"path": str(f), "old": "d", "new": "D"})
     assert "-d" in out and "+D" in out
     assert "-a" not in out and "-c" not in out       # unchanged lines stay unchanged
 
@@ -171,9 +174,9 @@ def test_preview_keeps_mixed_line_endings(tmp_path):
 def test_preview_says_a_non_unique_edit_will_fail(tmp_path):
     f = tmp_path / "m.txt"
     f.write_text("x\nx\n")
-    out = approve.diff_preview("edit_file", {"path": str(f), "old": "x", "new": "y"})
+    out = pypreview.diff_preview("edit_file", {"path": str(f), "old": "x", "new": "y"})
     assert "will fail" in out and "2 times" in out
-    out = approve.diff_preview("edit_file", {"path": str(f), "old": "x", "new": "y",
+    out = pypreview.diff_preview("edit_file", {"path": str(f), "old": "x", "new": "y",
                                              "replace_all": True})
     assert "+y" in out
 
@@ -181,7 +184,7 @@ def test_preview_says_a_non_unique_edit_will_fail(tmp_path):
 def test_preview_says_a_missing_old_will_fail(tmp_path):
     f = tmp_path / "m.txt"
     f.write_text("x\n")
-    out = approve.diff_preview("edit_file", {"path": str(f), "old": "zzz", "new": "y"})
+    out = pypreview.diff_preview("edit_file", {"path": str(f), "old": "zzz", "new": "y"})
     assert "will fail" in out and "not found" in out
 
 
@@ -254,35 +257,30 @@ def biglog(tmp_path):
 
 
 def test_paging_deep_into_a_file_is_correct(biglog):
-    from aurora import tools
-    out = tools.read_file(str(biglog), offset=150_000, limit=2)
+    out = pytools.read_file(str(biglog), offset=150_000, limit=2)
     assert out.splitlines()[1:] == ["line 150000", "line 150001"]
     assert out.startswith("[lines 150000-150001")
 
 
 def test_paging_past_the_end_says_so(biglog):
-    from aurora import tools
-    assert "fewer than" in tools.read_file(str(biglog), offset=300_000, limit=5)
+    assert "fewer than" in pytools.read_file(str(biglog), offset=300_000, limit=5)
 
 
 def test_paging_skips_multibyte_and_crlf_lines_correctly(tmp_path):
-    from aurora import tools
     f = tmp_path / "m.txt"
     f.write_bytes("é1\r\né2\r\né3\r\n".encode())
-    assert tools.read_file(str(f), offset=2, limit=1).splitlines()[1] == "é2"
+    assert pytools.read_file(str(f), offset=2, limit=1).splitlines()[1] == "é2"
 
 
 def test_tail_returns_the_last_lines(biglog):
-    from aurora import tools
-    out = tools.read_file(str(biglog), tail=3)
+    out = pytools.read_file(str(biglog), tail=3)
     assert out.splitlines()[1:] == ["line 199998", "line 199999", "line 200000"]
 
 
 def test_tail_of_a_short_file_reports_the_total(tmp_path):
-    from aurora import tools
     f = tmp_path / "s.txt"
     f.write_text("a\nb\n")
-    out = tools.read_file(str(f), tail=10)
+    out = pytools.read_file(str(f), tail=10)
     assert out.splitlines() == ["[last 2 lines of 2]", "a", "b"]
 
 
@@ -312,7 +310,6 @@ def test_real_looking_secrets_still_match(text):
 
 
 def test_keep_on_tool_output_is_remembered_for_the_session(tmp_path, monkeypatch):
-    from aurora import agent
     from aurora.providers.base import ToolCall, TurnResult
     from tests.test_core import FakeProvider, _cb
     f = tmp_path / ".env"
@@ -326,7 +323,7 @@ def test_keep_on_tool_output_is_remembered_for_the_session(tmp_path, monkeypatch
     for _ in range(2):
         calls = [ToolCall("1", "read_file", {"path": str(f)})]
         prov = FakeProvider([TurnResult(tool_calls=calls), TurnResult(text="ok")])
-        agent.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
+        loop.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
     assert asked == ["tool:read_file"]            # second read: not asked again
 
 
@@ -403,23 +400,22 @@ def clean_session():
 
 
 def test_session_rule_allows_without_saving(home, clean_session):
-    approve.add_session_rule("run_command", {"command": "make test"})
+    rules_rs.add_session_rule("run_command", {"command": "make test"})
     # `make` is in DANGEROUS_COMMANDS, so it is exact-only even for a session
-    assert approve.is_allowed("run_command", {"command": "make test"})
-    assert not approve.is_allowed("run_command", {"command": "make install"})
+    assert rules_rs.is_allowed("run_command", {"command": "make test"})
+    assert not rules_rs.is_allowed("run_command", {"command": "make install"})
     assert approve.load().get("run_command", []) == []
     assert approve.session_rules() == {"run_command": ["make test"]}
     approve.clear_session_rules()
-    assert not approve.is_allowed("run_command", {"command": "make test"})
+    assert not rules_rs.is_allowed("run_command", {"command": "make test"})
 
 
 def test_session_rule_uses_the_same_safety_scoping(home, clean_session):
-    approve.add_session_rule("run_command", {"command": "git -C ../lib status"})
-    assert not approve.is_allowed("run_command", {"command": "git -C / clean -fdx"})
+    rules_rs.add_session_rule("run_command", {"command": "git -C ../lib status"})
+    assert not rules_rs.is_allowed("run_command", {"command": "git -C / clean -fdx"})
 
 
 def test_choosing_t_at_the_prompt_runs_and_remembers(tmp_path, monkeypatch, clean_session):
-    from aurora import agent
     from aurora.providers.base import ToolCall, TurnResult
     from tests.test_core import FakeProvider, _cb
     monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
@@ -429,7 +425,7 @@ def test_choosing_t_at_the_prompt_runs_and_remembers(tmp_path, monkeypatch, clea
     for _ in range(2):
         calls = [ToolCall("1", "run_command", {"command": "echo hi there"})]
         prov = FakeProvider([TurnResult(tool_calls=calls), TurnResult(text="ok")])
-        agent.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
+        loop.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
     assert asked == ["echo hi there"]                 # second run: not asked
     assert approve.load().get("run_command", []) == []
 
@@ -459,7 +455,6 @@ def test_audit_and_prune_find_stale_rules(home):
 
 # ── R339: plan mode ────────────────────────────────────────────────────────
 def test_plan_mode_refuses_gated_calls_but_allows_reads(tmp_path, monkeypatch):
-    from aurora import agent
     from aurora.providers.base import ToolCall, TurnResult
     from tests.test_core import FakeProvider, _cb
     monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
@@ -474,7 +469,7 @@ def test_plan_mode_refuses_gated_calls_but_allows_reads(tmp_path, monkeypatch):
              ToolCall("2", "write_file", {"path": str(w), "content": "x"}),
              ToolCall("3", "run_command", {"command": "echo hi"})]
     prov = FakeProvider([TurnResult(tool_calls=calls), TurnResult(text="plan")])
-    agent.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
+    loop.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
     results = [x[2] for x in log if x[0] == "result"]
     assert "readable" in results[0]
     assert results[1].startswith("[plan mode") and results[2].startswith("[plan mode")
@@ -482,7 +477,6 @@ def test_plan_mode_refuses_gated_calls_but_allows_reads(tmp_path, monkeypatch):
 
 
 def test_plan_mode_beats_an_allowlist_rule(tmp_path, monkeypatch):
-    from aurora import agent
     from aurora.providers.base import ToolCall, TurnResult
     from tests.test_core import FakeProvider, _cb
     monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
@@ -492,7 +486,7 @@ def test_plan_mode_beats_an_allowlist_rule(tmp_path, monkeypatch):
     cb.plan_mode = lambda: True
     prov = FakeProvider([TurnResult(tool_calls=[ToolCall("1", "run_command", {"command": "echo hi"})]),
                          TurnResult(text="ok")])
-    agent.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
+    loop.run_turn(prov, "m", [{"role": "user", "content": "go"}], "", cb, 5, True)
     assert [x[2] for x in log if x[0] == "result"][0].startswith("[plan mode")
 
 
@@ -580,7 +574,6 @@ def test_send_is_refused_over_the_cap(eng):
 
 
 def test_a_round_over_the_cap_skips_its_tool_calls(tmp_path, monkeypatch):
-    from aurora import agent
     from aurora.providers.base import ToolCall, TurnResult
     from tests.test_core import FakeProvider, _cb
     w = tmp_path / "w.txt"
@@ -590,7 +583,7 @@ def test_a_round_over_the_cap_skips_its_tool_calls(tmp_path, monkeypatch):
     prov = FakeProvider([TurnResult(tool_calls=[ToolCall("1", "write_file",
                          {"path": str(w), "content": "x"})]), TurnResult(text="no")])
     msgs = [{"role": "user", "content": "go"}]
-    agent.run_turn(prov, "m", msgs, "", cb, 5, True)
+    loop.run_turn(prov, "m", msgs, "", cb, 5, True)
     assert not w.exists()
     assert ("notify", "stopped: daily spend limit $1.00 reached") in log
     assert "spend limit reached" in str(msgs)
@@ -712,19 +705,19 @@ def test_unreachable_message_is_a_sentence(err, expect):
     "/auto-approve on", "/auto-approve off", "/thinking", "/markdown",
     "/fallback on", "/cache off", "/redact", "/autocompact on", "/multiline off",
 ])
-def test_r346_toggles_run_now_while_busy(line):
+def test_r348_toggles_run_now_while_busy(line):
     from aurora import ui
     assert ui.side_safe_command(line)
 
 
 @pytest.mark.parametrize("line", ["/clear", "/compact", "/rewind", "/undo",
                                   "/redact allowlist clear", "/fallback maybe"])
-def test_r346_history_commands_still_wait(line):
+def test_r348_history_commands_still_wait(line):
     from aurora import ui
     assert not ui.side_safe_command(line)
 
 
-def test_r346_steer_notes_reach_the_models_next_result():
+def test_r348_steer_notes_reach_the_models_next_result():
     from aurora import engine
     e = engine.Engine.__new__(engine.Engine)
     e._steer_notes, e._steer_lock = [], engine._Lock()
@@ -734,9 +727,7 @@ def test_r346_steer_notes_reach_the_models_next_result():
     assert e.take_steer() == []
 
 
-@pytest.mark.python_loop  # steering is not in aurora-core/1 (the adapter says so)
-def test_r346_steer_rides_the_rounds_last_tool_result(tmp_path, monkeypatch):
-    from aurora import agent
+def test_r348_steer_rides_the_rounds_last_tool_result(tmp_path, monkeypatch):
     from aurora.providers.base import ToolCall, TurnResult
     from tests.test_core import FakeProvider, _cb
     monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))
@@ -748,7 +739,7 @@ def test_r346_steer_rides_the_rounds_last_tool_result(tmp_path, monkeypatch):
     prov = FakeProvider([TurnResult(tool_calls=[ToolCall("1", "read_file", {"path": str(f)})]),
                          TurnResult(text="ok")])
     msgs = [{"role": "user", "content": "go"}]
-    agent.run_turn(prov, "m", msgs, "", cb, 5, True)
+    loop.run_turn(prov, "m", msgs, "", cb, 5, True)
     assert "[user guidance: prefer rg]" in str(msgs)
 
 

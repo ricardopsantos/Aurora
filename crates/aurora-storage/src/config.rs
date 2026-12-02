@@ -70,7 +70,8 @@ fn yaml_to_json_in(v: serde_yaml_ng::Value, quoted: &std::collections::HashSet<S
 /// Parse one YAML file the way `yaml.safe_load(f) or {}` does.
 /// `yaml.safe_load(text)` as JSON; a parse error is an error.
 pub fn parse_yaml(text: &str) -> Result<Value> {
-    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|e| StorageError::Format(e.to_string()))?;
+    let mut y: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|e| StorageError::Format(e.to_string()))?;
+    y.apply_merge().map_err(|e| StorageError::Format(e.to_string()))?; // R657: `<<: *anchor`, as PyYAML does
     Ok(yaml_to_json_in(y, &quoted_words(text)))
 }
 
@@ -79,8 +80,9 @@ pub fn read_yaml(path: &Path) -> Result<Value> {
     if text.trim().is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let y: serde_yaml_ng::Value =
+    let mut y: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&text).map_err(|e| StorageError::Format(format!("{}: {e}", path.display())))?;
+    y.apply_merge().map_err(|e| StorageError::Format(format!("{}: {e}", path.display())))?; // R657
     Ok(match yaml_to_json_in(y, &quoted_words(&text)) {
         Value::Null => Value::Object(Map::new()),
         v => v,
@@ -241,6 +243,12 @@ mod tests {
 #[cfg(test)]
 mod yaml11_tests {
     use super::*;
+
+    #[test]
+    fn merge_keys_are_expanded() {
+        let v = parse_yaml("b: &b {type: openai, url: x}\np:\n  <<: *b\n  url: y\n").unwrap();
+        assert_eq!(v["p"], serde_json::json!({"type": "openai", "url": "y"}));
+    }
 
     #[test]
     fn yaml11_words_are_booleans_unless_quoted() {

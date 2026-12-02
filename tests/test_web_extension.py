@@ -7,6 +7,7 @@ It used to be enforced engine-side by `tools.specs(include_web)`; it is now
 ignored it — so that is what these tests pin down.
 """
 
+from tests import pytools
 import importlib.util
 import pathlib
 
@@ -53,11 +54,11 @@ def test_web_tools_are_runnable_through_the_extension_path(tmp_path, monkeypatch
     eng = _engine(tmp_path, monkeypatch)
     del eng
     try:
-        out = tools.run_tool("web_fetch", {"url": "http://127.0.0.1:9/nope"})
+        out = pytools.run_tool("web_fetch", {"url": "http://127.0.0.1:9/nope"})
         assert "web_fetch error" in out      # reached the runner, failed to connect
         assert "no such tool" not in out.lower()
     finally:
-        tools.set_extensions([], {})
+        pytools.set_extensions([], {})
 
 
 # ── the toggle that had to survive ─────────────────────────────────────────

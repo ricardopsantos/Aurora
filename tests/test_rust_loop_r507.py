@@ -7,18 +7,13 @@ import pytest
 
 from aurora import agent, approve, rustcore
 from aurora.providers.base import ToolCall, TurnResult
-from tests.conftest import _LoopOnlyEngine
+from tests.loop import _Engine as _LoopOnlyEngine
 from tests.test_core import FakeProvider, _cb
 from tests.test_rust_compat_r482 import aurora_rs  # noqa: F401
-
-REAL = agent.run_turn
 
 
 def _turn(core, tmp_path, prov, cb, max_iterations=5):
     msgs = [{"role": "user", "content": "go"}]
-    if core == "python":
-        t = REAL(prov, "m", msgs, "sys", cb, max_iterations, True)
-        return t, msgs
     cfg = tmp_path / f"cfg{len(list(tmp_path.glob('cfg*')))}.yaml"
     cfg.write_text("providers:\n  p:\n    type: openai\n    base_url: http://127.0.0.1:9/v1\n"
                    "models:\n  - provider: p\n    model: m\n    tools: true\nruntime:\n  sandbox: off\n")
@@ -35,10 +30,9 @@ def rs(aurora_rs, monkeypatch, tmp_path):
     monkeypatch.setenv("AURORA_HOME", str(tmp_path / "home"))   # approve.save must never reach the real allowlist
     (tmp_path / "home").mkdir()
     monkeypatch.setenv("AURORA_RS", aurora_rs)
-    monkeypatch.delenv("AURORA_CORE", raising=False)
 
 
-@pytest.mark.parametrize("core", ["python", "rust"])
+@pytest.mark.parametrize("core", ["rust"])
 def test_the_spend_limit_stops_a_turn_before_its_tools_run(core, tmp_path, rs):
     w = tmp_path / "w.txt"
     log = []
@@ -52,7 +46,7 @@ def test_the_spend_limit_stops_a_turn_before_its_tools_run(core, tmp_path, rs):
     assert "spend limit reached" in str(msgs)
 
 
-@pytest.mark.parametrize("core", ["python", "rust"])
+@pytest.mark.parametrize("core", ["rust"])
 def test_auto_continue_asks_again_at_the_backstop(core, tmp_path, rs, monkeypatch):
     monkeypatch.setattr(agent, "AUTO_CONTINUE_MAX_ROUNDS", 3)
     asked = []

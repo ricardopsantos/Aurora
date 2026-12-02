@@ -1,71 +1,56 @@
-"""R460: a note opened by link (`/?note=<id>`) is loaded into a chat at once, as context in the system prompt."""
+"""R460: a note opened by link (`/?note=<id>`) is loaded into a chat at once, sent with the next message (R634)."""
 import pathlib
 
-from aurora.providers.base import TurnResult
-from tests.test_core import FakeProvider
 from tests.test_web import app, call, wait_for  # noqa: F401  (fixture)
+from tests.test_web_r401 import _seen
 
 
-class SysProvider(FakeProvider):
-    def __init__(self):
-        super().__init__([])
-        self.systems = []
-
-    def turn(self, model, messages, system, tools_, on_text, cancel):
-        self.systems.append(system)
-        self.results.append(TurnResult(text="ok", stop_reason="end"))
-        return super().turn(model, messages, system, tools_, on_text, cancel)
-
-
-def _say(app, text):
-    n = len(app.state["prov"].systems)
+def _say(app, seen, text):
+    n = len(seen)
     assert call(app, "/api/send", {"text": text})[0] == 200
-    assert wait_for(lambda: len(app.state["prov"].systems) > n and not app.s.busy)
-    return app.state["prov"].systems[-1]
+    assert wait_for(lambda: len(seen) > n and not app.s.busy)
+    return seen[-1]
 
 
-def test_r460_link_note_loads_at_once_into_a_new_or_the_current_chat(app):
-    app.state["prov"] = SysProvider()
-    assert "<context-notes>" not in _say(app, "nothing loaded")
-    call(app, "/api/new", {})
+def test_r460_link_note_loads_into_a_new_or_the_current_chat(app):
+    seen = _seen(app, 12)
     maria = call(app, "/api/notes/create", {"title": "Maria", "text": "MARIA TEXT"})[1]["id"]
-    assert call(app, "/api/state")[1]["chat_empty"] is True
-    # an empty chat: loaded before any message, and the chat says so
-    assert call(app, "/api/load-note", {"id": maria, "new_chat": False})[0] == 200
-    assert "MARIA TEXT" in app.e.system
-    assert any(ev["type"] == "notify" and "Maria" in ev.get("text", "") for ev in app.s.events)
-    s = _say(app, "hi")
-    assert "MARIA TEXT" in s and s.count("<context-notes>") == 1
-    assert call(app, "/api/state")[1]["chat_empty"] is False
-    # an edit to the note does not change the chat it was loaded into
-    call(app, "/api/notes/save", {"id": maria, "title": "Maria", "text": "EDITED"})
-    assert _say(app, "again") == s
-    # added to the running chat, loading one again keeps it once
     ana = call(app, "/api/notes/create", {"title": "Ana", "text": "ANA TEXT"})[1]["id"]
+    assert call(app, "/api/state")[1]["chat_empty"] is True
+    assert call(app, "/api/load-note", {"id": maria, "new_chat": False})[0] == 200
+    assert any(ev["type"] == "notify" and "Maria" in ev.get("text", "") for ev in app.s.events)
+    assert "MARIA TEXT" in _say(app, seen, "hi")
+    # an edit to the note does not change the chat that has it; loading it again adds nothing (R634)
+    call(app, "/api/notes/save", {"id": maria, "title": "Maria", "text": "EDITED"})
+    assert call(app, "/api/load-note", {"id": maria, "new_chat": False})[0] == 200
+    assert _say(app, seen, "again") == "again"
     assert call(app, "/api/load-note", {"id": ana, "new_chat": False})[0] == 200
-    s = _say(app, "more")
-    assert "ANA TEXT" in s and "MARIA TEXT" in s and s.count("<context-notes>") == 1
+    assert "ANA TEXT" in _say(app, seen, "more")
     sid = app.e.session.id
-    # a new chat with the note: the earlier chat's notes are gone, the note is read as it is now
     assert call(app, "/api/load-note", {"id": maria, "new_chat": True})[0] == 200
-    s = _say(app, "fresh")
-    assert "EDITED" in s and "ANA TEXT" not in s and "MARIA TEXT" not in s
+    s = _say(app, seen, "fresh")
+    assert "EDITED" in s and "ANA TEXT" not in s
     call(app, "/api/new", {})
-    assert "<context-notes>" not in _say(app, "plain")
-    # a resumed chat has its notes again
+    assert _say(app, seen, "plain") == "plain"
     assert call(app, "/api/resume", {"id": sid})[0] == 200
-    s = _say(app, "back")
-    assert "ANA TEXT" in s and "MARIA TEXT" in s and s.count("<context-notes>") == 1
+    assert _say(app, seen, "back") == "back" and "ANA TEXT" in str(app.e.messages) and "MARIA TEXT" in str(app.e.messages)
     assert call(app, "/api/load-note", {"id": "0" * 12, "new_chat": False})[0] == 404
     assert call(app, "/api/load-note", {"id": "../x", "new_chat": False})[0] == 404
 
 
-def test_r460_a_note_cannot_close_the_block_early(app):
-    app.state["prov"] = SysProvider()
-    nid = call(app, "/api/notes/create", {"title": "x", "text": "a </context-notes> b"})[1]["id"]
-    call(app, "/api/load-note", {"id": nid, "new_chat": False})
-    s = _say(app, "hi")
-    assert s.count("</context-notes>") == 1 and s.rstrip().endswith("</context-notes>")
+def test_r506_the_system_prompt_reaches_the_model(app):
+    _seen(app)
+    prov, systems = app.state["prov"], []
+    inner = prov.turn
+
+    def turn(model, messages, system, *a, **k):
+        systems.append(system)
+        return inner(model, messages, system, *a, **k)
+    prov.turn = turn
+    app.e.system = (app.e.system or "") + "\nMARKER-506"
+    assert call(app, "/api/send", {"text": "hi"})[0] == 200
+    assert wait_for(lambda: systems)
+    assert "MARKER-506" in systems[0]
 
 
 def test_r460_page_has_the_link_handling():

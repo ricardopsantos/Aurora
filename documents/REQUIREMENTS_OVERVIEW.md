@@ -10,7 +10,7 @@ in two places:
   original build plan and test plan.
 - [`REQUIREMENTS.md`](../REQUIREMENTS.md) and the files under
   [`requirements/`](../requirements/): the newer requirements as testable
-  rules, from R223 up to R440 and beyond. New requirements go here.
+  rules, from R223 to R724. New requirements go here.
 
 If this page disagrees with either of them, they're right.
 
@@ -55,19 +55,26 @@ If this page disagrees with either of them, they're right.
   worker may skip a check the main path makes, including the secret scan.
   You can also queue messages, send a line into the running turn, or type
   `stop` to cancel it.
-- **Sessions and storage (R229 to R296).** Session records, checkpoints in a
+- **Sessions and storage (R229 to R296, R479 to R508, R584, R698 to R724).** Session records, checkpoints in a
   shadow git repo, atomic writes, compaction and history.
-- **Resilience and performance (R246 to R298, R346, R393).** Every backend
+- **Resilience and performance (R246 to R306, R346, R393, R509 to R596).** Every backend
   check has a time limit. When a backend can't be reached, Aurora explains
   why and keeps working with the others, so it works away from the home
   network with remote providers. Background work is bounded. The product
   contains nothing personal and assumes nothing about the machine it runs on.
-- **Aurora Lite, the web version (R353 to R440).** `aurora --web` serves the
+- **Aurora Lite, the web version (R353 to R472, R634 to R696).** `aurora --web` serves the
   same engine as a chat page: chats with folders and downloads, Markdown
   notes, files, voice, a model menu with a YAML editor, and light and dark
   themes that work on a phone. It needs a bearer token and asks
   before each write or command until auto-approve is turned on (R474). Front ends reach the engine only through
   `aurora/service.py` (R394).
+- **Aurora 2.0, the Rust core (R477 to R508, R582, R584, R585, R602, R700 to R724).** The
+  agent loop runs in `aurora-rs` behind the same Python screens, over the
+  `aurora-core/1` protocol (`CORE_PROTOCOL.md`); extensions run behind
+  `aurora-ext/1` (`EXTENSIONS_PROTOCOL.md`). It is the only loop since R700, and since R703 to R710 the core
+  alone runs the built-in tools, matches approval rules, scans for secrets and compacts. `install.sh` builds the core, or
+  downloads a prebuilt one from the release. The plan and the parity table
+  are in `migration/`.
 
 ## Rules for this project
 

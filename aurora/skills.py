@@ -139,18 +139,23 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
     Returns ({}, text) unchanged if there is no frontmatter fence at all —
     same fail-open shape as the rest of this module: a malformed doc skill
     should read as a doc skill with no description, not crash discovery."""
-    if not text.startswith("---"):
+    # R596: the fences are whole `---` lines. `text.split("---", 2)` ended the block at the first `---` ANYWHERE,
+    # so `description: fast --- and safe` was cut to "fast" and the rest of the frontmatter became the body
+    # the model was given as instructions.
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].rstrip() != "---":
         return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
+    end = next((j for j in range(1, len(lines)) if lines[j].rstrip() == "---"), None)
+    if end is None:
         return {}, text
+    raw = "".join(lines[1:end])
     try:
-        meta = yaml.safe_load(parts[1]) or {}
+        meta = yaml.safe_load(raw) or {}
         if not isinstance(meta, dict):
             meta = {}
     except yaml.YAMLError:
-        meta = _lenient_frontmatter(parts[1])
-    return meta, parts[2].lstrip("\n")
+        meta = _lenient_frontmatter(raw)
+    return meta, "".join(lines[end + 1:]).lstrip("\n")
 
 
 def discover_docs(doc_roots: list[str] | None = None) -> dict[str, Path]:
@@ -175,8 +180,19 @@ def discover_docs(doc_roots: list[str] | None = None) -> dict[str, Path]:
             walker = os.walk(root, followlinks=True)
         except OSError:
             continue
-        matches = []
-        for dirpath, _dirnames, filenames in walker:
+        matches, seen = [], set()
+        for dirpath, dirnames, filenames in walker:
+            # R595: each real directory once. A symlink back up the tree (`up -> ..`) made the walk recurse until
+            # the path was too long, and two such links made it exponential: `/name` hung the terminal.
+            try:
+                st = os.stat(dirpath)
+            except OSError:
+                dirnames[:] = []
+                continue
+            if (st.st_dev, st.st_ino) in seen:
+                dirnames[:] = []
+                continue
+            seen.add((st.st_dev, st.st_ino))
             if "SKILL.md" in filenames:
                 matches.append(Path(dirpath) / "SKILL.md")
         for p in sorted(matches):
