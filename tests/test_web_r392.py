@@ -240,7 +240,9 @@ def test_web_denylist_wins_even_with_auto_approve_on(app):
     fe = WebFrontend(app.s)
     ans = fe.approve("run_command", {"command": "sudo rm -rf /tmp/x"}, "")
     assert ans[0] == "n" and "policy blocks this command" in ans[1]   # R617's wording
-    assert fe.approve("run_command", {"command": "ls -la"}, "") == "y"
+    from aurora import sandbox
+    if sandbox.check(sandbox.policy_from({}, "/tmp"))[0]:
+        assert fe.approve("run_command", {"command": "ls -la"}, "") == "y"   # needs a working sandbox: without one every command asks
     assert web_core.web_denied("run_command", {"command": "git push origin main"})
     assert not web_core.web_denied("run_command", {"command": "git status"})
 

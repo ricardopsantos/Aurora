@@ -762,7 +762,7 @@ def test_engine_wires_mcp_tools_into_tools_specs(tmp_path, monkeypatch):
     from aurora.engine import Engine
     e = Engine(str(cfg))
     try:
-        assert not e.extension_warnings
+        assert not [w for w in e.extension_warnings if not w.startswith("sandbox unavailable")]   # a host without user namespaces is not a failure here
         assert e._mcp_manager is not None
         names = [s["name"] for s in pytools.specs()]
         assert "mcp_fake_echo" in names
@@ -781,7 +781,7 @@ def test_engine_without_mcp_servers_has_no_manager(tmp_path, monkeypatch):
     from aurora.engine import Engine
     e = Engine(str(cfg))
     assert e._mcp_manager is None
-    assert e.extension_warnings == []
+    assert [w for w in e.extension_warnings if not w.startswith("sandbox unavailable")] == []
 
 
 # ── R122: /extensions command + startup-banner visibility ─────────────────
